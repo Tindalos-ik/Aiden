@@ -1,193 +1,186 @@
 # Aiden 后端 Agent 实现详解
 
-本文只描述当前源码链路，不保留已删除节点和早期模型自主工具调用流程作为“当前实现”。先读 [技术学习路线](技术学习路线.md)、[LangChain](LangChain.md)、[LangGraph](LangGraph.md) 的基础，再用本文对照一次真实请求。HTTP 与协议见 [FastAPI](FastAPI.md)，检索见 [RAG](RAG.md)、[Milvus](Milvus.md)，存储见 [数据层](数据层.md)。源码存在不等于真实依赖环境已经验收。
+阅读顺序：[技术学习路线](技术学习路线.md) → [LangChain](LangChain.md) → [LangGraph](LangGraph.md) → 本文。HTTP 入口见 [FastAPI](FastAPI.md)，工具契约见 [tools](tools.md)，检索见 [RAG](RAG.md)、[Milvus](Milvus.md)，存储见 [数据层](数据层.md)。本文依据当前源码解释调用过程，场景和事件样例均为教学材料。
 
-## 1. 当前能力与关键边界
+## 1. 从基础对象理解一次请求
 
-Aiden 是订单客服原型。模型负责识别诉求、补全语义、评估证据和组织回答；**服务端负责工具名、参数、身份、业务授权与写入**，不是模型自主选择工具的 ReAct。
+**聊天会话**是 MySQL 中有所有者的 Conversation；**一轮消息**包含用户原文和对应助手回答；**图运行**是处理这一轮请求的 LangGraph 执行。三者分别承担业务容器、消息记录和流程编排职责。
 
-[registry.py](../backend/app/services/tools/registry.py) 的 `SUPPORT_TOOLS` 静态注册八个工具：`query_order`、`query_logistics`、`search_faq`、`query_after_sale`、`query_refund_policy`、`submit_after_sale`、`create_ticket`、`query_ticket`。运行时不会根据模型输出或外部服务动态发现工具。
+`SupportState` 是图节点共享的工作数据。它保存身份、历史消息、有序诉求、当前权限、工具结果和最终回答，不承担跨请求长期记忆。`messages` 使用 `add_messages`，按消息 ID 合并；普通字段由节点返回的更新覆盖。`TypedDict(total=False)` 允许字段逐步填入，不自动执行完整业务校验。
 
-一次发消息的顺序：
+节点工厂如 `make_recognize_intent(json_model)` 先接收依赖，再返回实际执行的节点函数；`build_support_graph()` 将节点与条件边装配成图。模型承担语义理解、证据评估和表达，服务端承担工具选择、参数构造和授权。当前采用固定业务图，未采用模型自主选择工具的 ReAct 或动态 MCP 发现。
 
-1. Cookie 鉴权、会话归属及请求校验。
-2. MySQL 原子写入用户消息和助手占位消息。
-3. 加载有限历史，识别最多四个独立诉求。
-4. 逐项授权、服务端合成工具调用、执行查询或获准写入、核验知识证据并冻结结果。
-5. 按项组织整轮回答；生成过程中实时发布 **delta 草稿**。
-6. 引用校验可能改写或替换草稿；最终结果由 `save_answer` 提交。
-7. 保存成功后发布 **final 权威正文与引用**，可选 `handoff`，正常结束 `done`；异常 `error`。
+### 从用户问题观察状态
 
-草稿已经展示，不能声称引用失败替换后“未曾暴露”。浏览器应以 final 替换草稿，而非追加另一个答案。
+教学问题：“查一下订单 A100 的物流，也想知道退款申请规则。”A100 是示例编号。
 
-## 2. 模块地图
-
-| 层 | 文件与入口 | 负责什么 |
+| 时点 | 工作数据变化 | 核验依据 |
 | --- | --- | --- |
-| HTTP | [conversations.py](../backend/app/api/routes/conversations.py)：`stream_message` | 校验、消息占位、运行图、SSE、重放和取消 |
-| 身份 | [deps.py](../backend/app/api/deps.py)：`current_identity`、`current_actor`、`current_staff` | Cookie 会话验证与角色限制 |
-| 模型 | [models.py](../backend/app/agent/models.py)：`create_models` | 流式答复与非流式JSON识别客户端 |
-| 图装配 | [graph.py](../backend/app/agent/graph.py)：`build_support_graph` | StateGraph 节点、条件边、单工具ToolNode |
-| 状态 | [state.py](../backend/app/agent/state.py)：`SupportState` | 身份、消息、诉求、授权、结果 |
-| 历史/保存 | [nodes/context.py](../backend/app/agent/nodes/context.py)：`make_load_context`、`make_save_answer` | 短数据库操作和评估边界 |
-| 识别/授权 | [nodes/intent.py](../backend/app/agent/nodes/intent.py)：`make_recognize_intent`、`route_intent` | JSON解析、原话来源、意图到权限 |
-| 调用/后处理 | [nodes/tools.py](../backend/app/agent/nodes/tools.py)：`make_dispatch_tool_call`、`after_tools` | 服务端参数、缓存、连续查询 |
-| 证据/收尾 | [nodes/knowledge.py](../backend/app/agent/nodes/knowledge.py)：`make_assess_knowledge`；[nodes/request.py](../backend/app/agent/nodes/request.py)：`finish_request` | 证据闸门、冻结当前项 |
-| 回答 | [nodes/answer.py](../backend/app/agent/nodes/answer.py)：`make_generate` | 按项生成、草稿事件、引用核验 |
-| 业务核验 | [order_routing.py](../backend/app/agent/order_routing.py)、[order_selection.py](../backend/app/agent/order_selection.py)、[refund.py](../backend/app/agent/refund.py) | 订单来源、列表选择、退款流程 |
-| 消息仓储 | [chat.py](../backend/app/persistence/mysql/chat.py) | 登录会话、聊天历史、幂等、终态写入 |
+| 入口 | 写入 `user_id`、`conversation_id`、`assistant_message_id` | Cookie 身份、会话归属、已创建消息对 |
+| 识别 | `requests` 按原话顺序保存物流和规则两项，索引为 0 | JSON schema、多项原话片段 |
+| 第一项授权 | 核对订单来源，开放物流或前置订单查询 | 当前原文、受信候选及本人 SQL 查询 |
+| 第一项收尾 | 冻结事实、清空本项权限、推进索引 | `finish_request()` |
+| 第二项执行 | `search_faq` 读取知识，进入 `assess_knowledge` | 检索状态、重排分与证据充分性 |
+| 生成保存 | 按项生成草稿、校验引用、保存最终正文 | `make_generate()`、`make_save_answer()` |
+| 返回浏览器 | `final` 替换草稿，再结束事件流 | 保存节点完成事件 |
 
-## 3. 图的当前主流程
+目标不足、查无结果、受控工具错误或知识不足可作为单项结果保留。未捕获异常会中断整图，由路由处理流内错误。
+
+## 2. 入口到最终结果
+
+入口为 [conversations.py](../backend/app/api/routes/conversations.py) 的 `stream_message()`：
+
+1. `current_actor()` 验证 Cookie 且要求普通用户角色；仓储核对会话归属。
+2. 校验 `text`，`create_message_pair()` 在同一事务内保存用户消息和助手 `streaming` 占位。
+3. 先发送 `start`。完成请求可直接重放；需生成时检查模型配置并构建图。
+4. 图加载有限历史，识别最多四项诉求，逐项授权和执行。
+5. 生成节点发布未完成引用核验的 `delta` 草稿。
+6. `save_answer` 保存最终正文、引用及相关状态后，路由发送 `final`；必要时发送 `handoff`，正常结束发送 `done`。
+7. 配置或执行失败发送 `error`；取消时执行消息状态收尾。
+
+数据库用户消息保存原文，`completed_question` 只用于本轮理解与回答。数据库 Session 不进入 State，也不跨模型 `await` 持有。
+
+## 3. 模块与职责
+
+| 功能 | 文件与入口 | 产生的结果 |
+| --- | --- | --- |
+| HTTP 生命周期 | [conversations.py](../backend/app/api/routes/conversations.py)：`stream_message` | SSE、重放、错误和取消收尾 |
+| 身份与角色 | [deps.py](../backend/app/api/deps.py)：`current_identity`、`current_actor`、`current_staff` | 可信用户身份或 HTTP 错误 |
+| 模型客户端 | [models.py](../backend/app/agent/models.py)：`create_models` | 流式答复模型、非流式 JSON 模型 |
+| 图与 State | [graph.py](../backend/app/agent/graph.py)：`build_support_graph`；[state.py](../backend/app/agent/state.py)：`SupportState` | 节点、条件转移、运行字段 |
+| 历史与保存 | [nodes/context.py](../backend/app/agent/nodes/context.py)：`make_load_context`、`make_save_answer` | 有限消息、退款上下文、最终持久化 |
+| 拆分与授权 | [nodes/intent.py](../backend/app/agent/nodes/intent.py)：`make_recognize_intent`、`route_intent` | 有序请求及当前项白名单 |
+| 派发与后处理 | [nodes/tools.py](../backend/app/agent/nodes/tools.py)：`make_dispatch_tool_call`、`after_tools` | 合成调用、缓存复用、连续查询 |
+| 知识核验 | [nodes/knowledge.py](../backend/app/agent/nodes/knowledge.py)：`make_assess_knowledge` | 可引用证据或受控拒答 |
+| 单项冻结 | [nodes/request.py](../backend/app/agent/nodes/request.py)：`finish_request` | `request_results`、下一项索引 |
+| 最终生成 | [nodes/answer.py](../backend/app/agent/nodes/answer.py)：`make_generate` | 按项正文、引用、退款待确认状态 |
+| 订单与退款 | [order_routing.py](../backend/app/agent/order_routing.py)、[order_selection.py](../backend/app/agent/order_selection.py)、[refund.py](../backend/app/agent/refund.py) | 核单、候选选择、政策与确认阶段 |
+| 消息事务 | [chat.py](../backend/app/persistence/mysql/chat.py) | 消息对、有限历史、终态保护 |
+
+## 4. 图如何执行
 
 ```mermaid
 graph TD
-    start["START"] --> load["load_context"]
-    load --> recognize["recognize_intent"]
-    recognize --> route["route_intent"]
-    route -->|有工具权限| dispatch["dispatch_tool_call"]
-    route -->|无工具权限| finish["finish_request"]
-    dispatch -->|合法唯一调用| run["run_tool 单工具 ToolNode"]
-    dispatch -->|缓存命中| after["after_tools"]
-    dispatch -->|无合法唯一调用| finish
-    run --> after
-    after -->|需要继续查询| dispatch
-    after -->|本项知识检索结果| assess["assess_knowledge"]
-    after -->|其他结果| finish
-    assess --> finish
-    finish -->|还有诉求| route
-    finish -->|诉求处理完| generate["generate"]
-    generate --> save["save_answer"]
-    save --> done["END"]
+    Start["START"] --> Load["load_context"]
+    Load --> Recognize["recognize_intent"]
+    Recognize --> Route["route_intent"]
+    Route -->|获准| Dispatch["dispatch_tool_call"]
+    Route -->|无工具| Finish["finish_request"]
+    Dispatch -->|执行| Tool["对应 run 工具节点"]
+    Dispatch -->|缓存| After["after_tools"]
+    Dispatch -->|拒绝| Finish
+    Tool --> After
+    After -->|继续查询| Dispatch
+    After -->|知识结果| Assess["assess_knowledge"]
+    After -->|已处理| Finish
+    Assess --> Finish
+    Finish -->|还有诉求| Route
+    Finish -->|处理完毕| Generate["generate"]
+    Generate --> Save["save_answer"]
+    Save --> End["END"]
 ```
 
-图中 `run_tool` 是八个 `run_<工具名>` 节点的归纳表示，不是源码节点名。`build_support_graph()` 为每个注册工具创建独立 `ToolNode([tool], handle_tool_errors=False)`。
+图中工具方框归纳八个 `run_<工具名>` 节点；每个节点实际为 `ToolNode([tool], handle_tool_errors=False)`。四个条件函数分别是 `route_after_intent`、`route_dispatched_tool`、`route_after_tools`、`route_next_request`。`generate` 的唯一出边通往 `save_answer`。
 
-条件函数在 [graph.py](../backend/app/agent/graph.py)：`route_after_intent` 选择派发或收尾；`route_dispatched_tool` 选择工具、缓存或收尾；`route_after_tools` 选择继续查询、知识核验或收尾；`route_next_request` 选择下一项或生成。`generate` 的唯一出边是 `save_answer`，不是模型回答后再自由选择工具。
+同项连续查询由服务端条件控制，例如查本人订单后查物流或退款政策。多项循环通过 `requests`、`request_index`、`request_results` 维护顺序。收尾冻结本项工具事实、引用、检索快照、低置信度信息与直接答复，再处理下一项；最终生成按原顺序组合。
 
-## 4. 配置与模型接口
+## 5. 模型配置与结构化识别
 
-[settings.py](../backend/app/config/settings.py) 加载本地环境配置，保存模型、Cookie及历史限制；不在文档输出真实配置或密钥。[database.py](../backend/app/persistence/mysql/database.py) 的 `database_url_from_env()` 只从进程环境读连接串，不自行加载环境文件，Engine按URL缓存，导入不会创建表。
+[settings.py](../backend/app/config/settings.py) 加载运行配置；[models.py](../backend/app/agent/models.py) 的 `model_configuration_error()` 检查 `OPENAI_API_KEY` 和 `OPENAI_MODEL`。配置缺失发送错误，不产生固定业务答案。文档示例不得填写实际密钥。
 
-[models.py](../backend/app/agent/models.py) 的 `model_configuration_error()` 检查 API Key 与模型名，缺配置时路由发error，不返回固定假模型答案。`create_models()` 配置答复模型温度0.2、流式、最大800 tokens；识别模型关闭流式并 `bind(response_format={"type":"json_object"})`。
+`create_models()` 创建温度 0.2、最大 800 tokens 的流式答复客户端，以及关闭流式、绑定 `response_format={"type":"json_object"}` 的识别客户端。客户端构造不发请求。兼容接口对思考字段和 usage 的支持应按供应商核对；源码针对服务端合成工具历史缺少 `reasoning_content` 的兼容问题说明了 `OPENAI_THINKING_MODE=disabled`，不要求所有供应商统一使用该值。
 
-兼容服务的思考模式、usage与工具历史要求不同。源码对 DeepSeek 等的服务端合成调用缺少 `reasoning_content` 情形给出 `OPENAI_THINKING_MODE=disabled` 的配置说明；这不是所有模型一律必须关闭思考的结论。模型创建不是请求成功或服务验收。
+识别使用 [intent.py](../backend/app/agent/intent.py) 的 `MULTI_REQUEST_PROMPT` 和 `SupportRequests` / `SupportRequest`，以 JSON mode 加显式 Pydantic 校验完成结构化识别。
 
-## 5. Prompt、JSON与授权
+- 先仅输入本轮原话，非法 JSON 或 schema 不符重试一次；超四项要求分批，不截断结果。
+- 当 `len(messages)>2` 且存在退款上下文、上一轮规范订单列表，或任一项为 `other` / 需澄清时，带有限历史再识别。历史结果解析失败保留当前原话识别结果；模型调用异常仍可传播。
+- 多项的 `original_question_quote` 必须逐字来自本轮原文，否则整轮拒绝该拆分。
+- `intent` 九选一，`goal` 为固定目标；`cofidence` 是实际契约拼写，范围 0 到 1。非闲聊低于 0.55 时关闭业务工具；通过分数检查后继续核对来源与授权。
 
-当前识别指令为 [intent.py](../backend/app/agent/intent.py) 的 `MULTI_REQUEST_PROMPT`，结果模型为 `SupportRequest` / `SupportRequests`。识别入口没有分别调用旧单项分类/补全提示词，也没有使用 `with_structured_output()`。
+完整字段、目标映射和历史条件见 [语义识别与意图路由前置层](语义识别与意图路由前置层.md)。
 
-`_structured_messages()` 移除历史SystemMessage，换成阶段指令与schema；`make_recognize_intent()` 先只看本轮原话，JSON或字段格式异常再尝试一次。存在退款上下文、上一轮订单列表或目标不明确时，再结合有限历史识别。多诉求要求每项 `original_question_quote` 来自本轮原话，不能把别项证据挂错。
+## 6. 工具、身份和缓存
 
-关键字段：`intent` 九选一、`goal` 固定业务目标、`cofidence` 为0到1（保留契约拼写）、`completed_question`、订单引用、`action_quote`、退款原因和态度。JSON模式不等于业务正确，Pydantic也只能限制结构；授权仍由 `route_intent()` 与 `_route_request()` 复核。
+[registry.py](../backend/app/services/tools/registry.py) 的 `SUPPORT_TOOLS` 静态登记：
 
-- 非闲聊低置信度（低于0.55）不进入业务工具；`other` 兜底。
-- 商品/政策知识问答可获得 `search_faq`；本人申请/工单走对应工具。
-- 订单号与引用表达必须核验来源；数据归属最终在SQL中限制。
-- 写操作的动作原话、退款确认及政策依据另外校验，不能由模型置信度授予写权限。
+| 工具 | 实现文件 | 业务边界 |
+| --- | --- | --- |
+| `query_order`、`query_logistics` | [customer.py](../backend/app/services/tools/customer.py) | 本人订单、包裹和轨迹 |
+| `search_faq` | [customer.py](../backend/app/services/tools/customer.py) → [retrieval.py](../backend/app/services/rag/retrieval.py) | 公共知识候选回 MySQL 取有效正文，再精排与核验 |
+| `query_after_sale` | [after_sale.py](../backend/app/services/tools/after_sale.py) | 本人售后申请 |
+| `query_refund_policy`、`submit_after_sale` | [after_sale_submit.py](../backend/app/services/tools/after_sale_submit.py) | 当前商家政策、受控退款申请 |
+| `create_ticket` | [ticket_create.py](../backend/app/services/tools/ticket_create.py) | 本轮动作原话授权的工单登记 |
+| `query_ticket` | [ticket_query.py](../backend/app/services/tools/ticket_query.py) | 本人工单 |
 
-数据库保存用户原文，不用补全问题覆盖原文。客服主约束来自 [prompt.py](../backend/app/agent/prompt.py) 的 `SYSTEM_PROMPT`。
+服务端只在唯一白名单合法时合成 `AIMessage.tool_calls`；`InjectedState` 注入认证身份等字段，工具返回 JSON 字符串与关联 `ToolMessage`。SQL 以认证身份检查数据归属。
 
-## 6. 会话、历史与持久化
+`query_cache` 用本轮 `name+args` 保存已执行结果，命中时合成调用关系并进入后处理，覆盖范围包含注册的读写工具。消息重试、退款申请与工单写入的幂等分别由持久层实现，缓存只负责本轮结果复用。
 
-登录会话是Cookie令牌及服务端登录记录；聊天会话是一个有所有者的Conversation及Message。`current_identity()` 验证Cookie，`current_actor()`进一步只允许普通用户对话，员工接口用 `current_staff()`。
+工具捕获后转换的 `status=error` 属受控结果；`status=ok, found=false` 表示空业务结果。`handle_tool_errors=False` 允许未捕获异常传播到流式路由，两种失败路径应分别排查。
 
-[chat.py](../backend/app/persistence/mysql/chat.py) 的 `create_message_pair()` 在一个事务内创建用户消息与助手占位，使用 `clientMessageId` 做幂等；相同键和相同原文的完成回答可重放，正在生成拒绝并发重发。错误/中断记录只有在对应用户消息仍是最新用户轮、会话仍处于bot状态且没有其他streaming消息时，才允许重生成而不重复插入用户消息；不能任意重生成旧轮回答。
+## 7. 业务链路与可信边界
 
-`recent_messages()` 读取归属用户的有限上下文，排除本轮助手占位；默认上限为16条消息、单条2000字符、总12000字符，对应 [settings.py](../backend/app/config/settings.py) 的 `Settings.max_history_messages`、`max_message_chars`、`max_context_chars`。这些是可在Settings中调整的配置值，不是不可变的框架上限，也不是当前由环境变量读取的参数。从最新消息消耗预算后反转为时间正序。这是字符预算，不是模型token预算。
+### 订单、物流和列表选择
 
-`make_load_context()` 把普通历史数据转成LangChain消息；Session在模型await前关闭。当前没有持久化checkpointer或摘要节点，跨请求历史与退款 `workflow_state` 都来自MySQL，不是图断点自动续跑。
+`_semantic_route()` 校验订单号是否来自本轮原文，或能否绑定最近规范订单列表中的唯一候选。`reference_quote` 必须来自本轮；序号和尾号按各自字段处理，尾号需要唯一匹配。缺少目标可先列本人近期最多五笔订单。
 
-## 7. State 与节点更新
-
-`SupportState` 是 `TypedDict(total=False)`，节点逐步写入字段；`messages` 使用 `add_messages` reducer按消息ID合并，其他普通字段由返回更新覆盖。节点只返回需要更新的字段；State中没有数据库Session。
-
-`requests` 保存有序诉求，`request_index`定位当前项，`request_results`保存冻结结果。`finish_request()`在当前项完成后冻结工具事实、引用、检索快照和澄清结果，再推进索引。全轮处理完后 `make_generate()`按项组合答复，一项澄清或失败不等于吞掉其他项。
-
-`query_cache`用于同轮相同调用结果复用；缓存命中合成关联ToolMessage，直接进入 `after_tools`。它不是跨用户共享业务缓存，也不是长期记忆。
-
-## 8. 三条典型业务链路
+历史列表选择先重新查询本人近期订单，由 `_order_lookup_result()` 复核后开放后续工具。本轮前项已经核验的列表可供后项物流选择使用。显式订单号查物流时，工具自身仍按当前用户核验订单。
 
 ### 知识咨询
 
-```text
-识别product/policy → 授权search_faq → 服务端传completed_question
-→ Milvus召回 → MySQL回表有效性过滤 → rerank
-→ assess_knowledge → finish_request → generate → save_answer
-```
+`product/policy → search_faq → 检索 → assess_knowledge → finish_request → generate → save_answer`。检索采用 Milvus 召回、MySQL 有效性过滤及精排，故障不静默改成 MySQL `LIKE`。证据节点区分空召回、分数不足、模型判定证据不足与服务错误。
 
-`make_assess_knowledge()`处理空召回、重排分阈值及模型证据充分性核验；服务故障不冒充知识缺失。生成再校验引用编号；编号缺失或越界可替换拒答。这个检查不是每条事实都已得到语义证明。
+生成阶段重编全轮引用编号，校验回答至少含引用且使用编号属于允许集合；缺失或越界可替换为拒答。这条检查不提供逐事实语义证明。实时草稿已经对浏览器可见，最终替换无法消除此前暴露。
 
-### 查物流与订单选择
+### 退款、工单与人工队列
 
-[order_routing.py](../backend/app/agent/order_routing.py) 的 `_semantic_route()`核验订单引用；目标不唯一时先查本人近期订单。`after_tools()`结合 [order_selection.py](../backend/app/agent/order_selection.py) 的 `_order_lookup_result()`决定列候选或继续查询。下一轮列表选择要再次查本人近期订单复核后才开放物流工具；号码本身不能绕过用户归属。
+`refund_return + create_ticket` 的目标枚举进入退款专用流程。单商品退款先核本人订单和用户原因，再通过 `query_refund_policy` 读取 `preview_request()` 提供的当前有效商家政策。原因与政策去空白、标点后做子串匹配；近义表述可能漏匹配，否定或排除条款中的包含也可能误匹配，最终申请仍待员工审核。
 
-### 退款和工单写入
+通过后生成固定确认话术，将订单、原因、政策 ID 和快照随助手正文保存到 `workflow_state`。下一轮图核对确认上下文；写入层另要求用户原文去首尾空白后精确为“确认提交”，并复核本人订单、商品、当前政策及完整快照。同 ID 政策内容变化也使旧确认失效；回复“重新核验”后重新查单、查政策并再次确认。
 
-单商品退款先核对本人订单、原因和当前有效商家退款政策。生成登记前说明及固定确认话术，将确认状态存入助手消息 `workflow_state`。下一轮明确 `确认提交` 与紧邻上一轮已保存状态均通过复核，才开放 `submit_after_sale`。写入层还核对现行政策快照；知识库检索结果不授予退款权限。
+退货、换货及多商品订单核单后引导到 `/app/service` 选择具体商品。对话与页面提交均要求有效政策；缺少覆盖政策时记录 `refund_policy_unavailable` 并提供核对路径。
 
-多商品退款、退货与换货引导到售后页面，不描述成已接入对话自助办理。`create_ticket`依据已核验本轮动作原话登记待处理工单；登记不等于员工解决问题。退款审核通过也不代表外部支付退款到账。完整业务限制见 [售后与工单](售后与工单.md)。
+`create_ticket` 只登记待处理工单，人工队列由独立状态变更负责。明确人工诉求在保存回答事务中将会话转为 `waiting`；员工通过 HTTP 接待和页面刷新，当前没有 WebSocket 实时推送。退款申请创建后待审核，审核通过不代表外部支付退款到账。细节见 [售后与工单](售后与工单.md)。
 
-## 9. 工具和数据访问
+## 8. 历史、重试与保存
 
-| 工具 | 文件与符号 | 数据边界 |
+登录会话保存 Cookie 令牌对应的服务端登录记录；聊天会话按用户拥有。`create_message_pair()` 锁会话行，原子创建用户消息和助手占位，使用 `clientMessageId` 关联重试：同键不同原文拒绝；完成记录重放；生成中记录拒绝并发重发。错误/中断记录仅在仍属最新用户轮、会话处于 bot 且没有其他生成消息时允许重新生成，复用用户消息。
+
+`recent_messages()` 排除助手占位，按最新消息消耗字符预算再反转为时间正序。`Settings` 默认最多 16 条、单条 2000 字符、总 12000 字符；这些可在 Settings 中调整，当前未由环境变量读取，且均为字符预算。图没有摘要节点或持久化 checkpointer，跨请求上下文及退款阶段来自 MySQL。
+
+`finish_assistant_message()` 只更新 `streaming` 行；最终正文、引用、检索快照、低置信度记录及必要的人工状态同事务保存。`messages.workflow_state` 不随普通消息 API 返回。
+
+## 9. SSE、取消与最终正文
+
+`astream_events(version="v2")` 的事件由 [sse.py](../backend/app/api/sse.py) 编码。协议事件如下：
+
+| 事件 | 数据 | 含义 |
 | --- | --- | --- |
-| 订单、物流 | [customer.py](../backend/app/services/tools/customer.py)：`query_order`、`query_logistics` | InjectedState身份；[queries.py](../backend/app/persistence/mysql/queries.py) 按本人过滤 |
-| 知识 | 同上：`search_faq`；[retrieval.py](../backend/app/services/rag/retrieval.py)：`semantic_search` | Milvus候选先回MySQL取有效权威正文，再精排 |
-| 售后进度 | [after_sale.py](../backend/app/services/tools/after_sale.py)：`query_after_sale` | 本人申请 |
-| 退款政策/登记 | [after_sale_submit.py](../backend/app/services/tools/after_sale_submit.py)：`query_refund_policy`、`submit_after_sale` | 当前商家政策和明确确认 |
-| 工单登记/查询 | [ticket_create.py](../backend/app/services/tools/ticket_create.py)：`create_ticket`；[ticket_query.py](../backend/app/services/tools/ticket_query.py)：`query_ticket` | 原话授权、本人数据 |
+| `start` | `messageId` | 已确定助手消息行 |
+| `progress` | `stage`、`message` | 受控阶段和顶层工具进度，不含原始参数/结果 |
+| `delta` | `text` | 仅来自 generate 内 `support_answer_delta` 的未核验草稿 |
+| `final` | `text`、`citations` | save_answer 完成后的权威正文与引用 |
+| `handoff` | `{}` | 最终保存已提交人工队列变更 |
+| `done` | `{}` | 正常结束 |
+| `error` | `error` | 配置或执行失败，与 done 互斥 |
 
-工具整理为普通JSON字符串，不把ORM对象、连接或原始异常交给模型。知识默认dense+BM25/RRF+rerank，详见 [Milvus](Milvus.md)；不静默改为MySQL LIKE查询。
-
-## 10. 当前 SSE 契约
-
-路由调用 `astream_events(version="v2")`，用 [sse.py](../backend/app/api/sse.py) 的 `sse_event()`编码 `event:`、JSON `data:` 和末尾空行。
-
-| 事件 | 载荷 | 时机 |
-| --- | --- | --- |
-| `start` | `messageId` | 助手行已确定，开始生成/重放 |
-| `progress` | `stage`、`message` | 受控阶段和顶层工具进度，无原始参数/结果 |
-| `delta` | `text` | 仅转发generate节点内 `support_answer_delta`，是未核验草稿，可多次 |
-| `final` | `text`、`citations` | save_answer的on_chain_end后，权威正文替换草稿 |
-| `handoff` | 空对象 | 最终保存已提交人工转接时 |
-| `done` | 空对象 | 正常结束 |
-| `error` | `error` | 配置或执行失败；与done互斥 |
-
-当前后端**不另发 `citations` 事件**；前端可能仍兼容它，不等于后端现行输出。
+当前后端没有单独 `citations` 事件。完成重放只发送 `start → final → done`，不重新运行图。以下仅说明编码：
 
 ```text
-event: start
-data: {"messageId":"教学占位ID"}
-
-event: delta
-data: {"text":"尚未核验的草稿"}
-
 event: final
 data: {"text":"已保存的最终回答","citations":[]}
 
-event: done
-data: {}
-
 ```
 
-上面是契约示意，不是本次运行记录。完成重放仅 `start → final → done`，不再执行图。`make_save_answer()`调用 `finish_assistant_message()`，同事务保存最终正文、引用、检索快照、低置信度问题及必要的人工状态。
+前端必须用 final 替换草稿。浏览器取消后，服务端对未获得保存结果的运行用空正文 `stopped` 收尾，草稿不落库；仓储终态闸门保护已提交 complete。已提交的业务写入继续存在，供应商停止生成/计费取决于其接口行为。断开的连接仅执行数据库收尾。
 
-客户端取消时，未获得保存结果的生成记录以空正文 `stopped`收尾，草稿不落库；仓储终态闸门保护已提交的 `complete`，迟到取消不能降级它。保存事件到达后路由放弃取消收尾权。断线不再承诺能发送error给已关闭连接。
+## 10. 源码阅读与排查
 
-## 11. 已实现与未实现要分开
+1. HTTP 状态失败：看 `deps.py`、请求 schema、会话归属和 `create_message_pair()` 冲突。
+2. 未调用工具：看识别字段、原话来源、`route_intent()` 白名单和派发参数条件。
+3. 连续查单：看 `order_routing.py`、`order_selection.py`、`after_tools()` 的服务端分支。
+4. 知识拒答：依次查检索状态、证据闸门和生成引用校验，区分服务故障与证据不足。
+5. 退款被拒：查上一条已保存确认、当前原文、政策完整快照和 `submit_request()`。
+6. 草稿后无 final：查生成异常、保存事务、取消收尾及数据库终态。
 
-当前源码包括Cookie鉴权、本人订单/物流/售后/工单、受控退款与工单登记、知识检索与人工审核补库、员工人工排队接待、主题分类旁路及可观测性路由。员工接待当前靠HTTP和页面刷新，不是WebSocket实时推送。
-
-摘要记忆、持久化checkpointer、模型自主ReAct、动态MCP发现、对话内完整退货换货办理等不能写成已实现。目标设计见 [Aiden](Aiden.md)，当前能力应以注册路由和实际调用链为准。
-
-`build_support_graph(evaluation=...)`可替换历史与保存边界，默认禁止业务写工具；允许写评估还要求隔离环境和账号。mock演示、单元替身、模型依赖调用及健康接口成功都不等于真实服务验收。
-
-## 12. 排查与源码阅读顺序
-
-1. [conversations.py](../backend/app/api/routes/conversations.py) `stream_message`：区分HTTP校验失败与SSE开始后的错误。
-2. [graph.py](../backend/app/agent/graph.py) `build_support_graph`：从条件边解释实际经过的节点。
-3. [nodes/intent.py](../backend/app/agent/nodes/intent.py) → [nodes/tools.py](../backend/app/agent/nodes/tools.py)：检查意图、原话、权限和参数。
-4. [retrieval.py](../backend/app/services/rag/retrieval.py) → [nodes/knowledge.py](../backend/app/agent/nodes/knowledge.py)：区分服务故障、空召回、证据不足。
-5. [nodes/answer.py](../backend/app/agent/nodes/answer.py) → [nodes/context.py](../backend/app/agent/nodes/context.py) → [chat.py](../backend/app/persistence/mysql/chat.py)：核验草稿、final和数据库终态。
-
-本篇只给静态实现依据；真实验收应记录具体问题、账号/前置状态、依赖版本、SSE最终事件及数据库结果，不沿用旧事件契约的历史记录证明新链路已测。
+主题分类与可观测性有独立路由；主题分类器尚未接入在线识别节点。摘要记忆、持久化图断点和完整对话退换货办理的目标设计见 [Aiden](Aiden.md)。评估入口 `build_support_graph(evaluation=...)` 可替换历史/保存边界，默认关闭业务写工具；启用写评估需隔离环境与 eval_ 账号。

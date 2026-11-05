@@ -1,42 +1,55 @@
-# LangGraph：从状态更新到 Aiden 多诉求客服图
+# LangGraph：状态更新、条件边与客服流程
 
-阅读入口：[技术学习路线](技术学习路线.md) → [LangChain](LangChain.md) → 本文 → [Agent 实现详解](Agent实现详解.md)。本文讲编排机制；HTTP 协议见 [FastAPI](FastAPI.md)，知识处理见 [RAG](RAG.md)。
+阅读顺序：[技术学习路线](技术学习路线.md) → [LangChain](LangChain.md) → 本文 → [Agent 实现详解](Agent实现详解.md)。网络协议见 [FastAPI](FastAPI.md)，知识处理见 [RAG](RAG.md)。示例只演示图机制，业务运行请对照源码入口。
 
-## 1. 图为什么比一个大函数更容易解释
+## 1. 用图表达有分支的过程
 
-一次客服请求包含读取历史、识别、授权、工具查询、证据校验、答复和保存。有些步骤固定，有些根据结果选择下一步。LangGraph 用“节点做工作、边决定下一站、State 交换数据”表示这种流程。
+一条客服消息需要读取历史、理解诉求、核对权限、查询业务数据、检查证据、生成答复并保存。有些步骤固定，有些按结果选择下一步。LangGraph 使用节点、边和 State 表达这些关系。
 
-项目声明 `langgraph>=0.2.60,<2.0`，见 [requirements.txt](../backend/requirements.txt)。图能表达循环，不表示模型能自由选择工具；有 State，也不表示系统自动持久化 State。
+- **节点：** 读取当前状态，执行工作，返回更新。
+- **固定边：** 指定节点完成后的下一站。
+- **条件边：** 调用选择函数，按状态映射到下一站。
+- **State：** 节点之间共享的运行数据。
+- **编译：** 把图定义装配成可调用对象。
 
-## 2. State、节点和 reducer
+[requirements.txt](../backend/requirements.txt) 声明 `langgraph>=0.2.60,<2.0`。Aiden 使用固定业务条件编排多诉求流程；工具调用由服务端合成，模型负责理解和表达。当前图未采用自主 ReAct 循环或动态 MCP 发现。
 
-普通字段通常由节点返回的更新覆盖；带 reducer 的字段用指定函数合并。节点返回的是**局部更新**，不是必须重新返回整个状态。`TypedDict` 描述字段类型，`total=False` 允许字段逐步填入，不会自动补默认值或执行完整业务校验。
+## 2. State 与局部更新
 
-[SupportState](../backend/app/agent/state.py) 中：
+普通字段通常由节点返回的新值覆盖。带 reducer 的字段按指定函数合并。节点只需返回本次修改的字段，其他字段保留。
+
+[SupportState](../backend/app/agent/state.py) 定义：
 
 ```python
 messages: Annotated[list[BaseMessage], add_messages]
 ```
 
-`add_messages` 按消息 ID 合并：新 ID 的消息加入列表，同 ID 的消息可以替换旧消息。因此它不能简单理解成无条件 `list.extend`。订单授权、诉求索引、最终正文等普通字段没有这条消息 reducer，需要节点明确返回新值。
+`add_messages` 按消息 ID 合并，新 ID 加入列表，同 ID 可替换已有消息。普通字段如 `request_index` 没有这条 reducer，节点需明确返回新的索引。`TypedDict(total=False)` 描述逐步填入的字段类型，默认值和业务校验仍由实现负责。
 
-一个**只操作内存、不调用模型和数据库**的教学图：
+### 可独立阅读的内存图
+
+下例只去除字符串首尾空白，并在有正文时生成内存结果：
 
 ```python
+"""演示局部状态更新与条件边，不访问外部服务。"""
 from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 class DemoState(TypedDict, total=False):
+    """保存输入 text 和生成后的 result。"""
     text: str
     result: str
 
 def normalize(state: DemoState) -> dict:
+    """读取 state 的 text，返回去除首尾空白后的更新。"""
     return {"text": state["text"].strip()}
 
 def reply(state: DemoState) -> dict:
+    """根据 state 的规范化 text 生成 result。"""
     return {"result": "收到：" + state["text"]}
 
 def route(state: DemoState) -> str:
+    """按 state 的 text 是否为空选择 reply 或结束。"""
     return "reply" if state["text"] else "finish"
 
 builder = StateGraph(DemoState)
@@ -49,100 +62,119 @@ graph = builder.compile()
 result = graph.invoke({"text": "  示例  "})
 ```
 
-执行时 `normalize` 更新 `text`，条件函数读取更新后的 State 决定是否进入 `reply`。`result` 不会抹掉已有 `text`。这个例子解释状态转移，不代表业务流程验收。
+`normalize` 返回后，条件函数读取更新后的 text。有正文进入 reply，空白输入直接结束。reply 仅更新 result，已规范化 text 仍保留在最终状态中。
 
-## 3. 固定边和条件边
+## 3. 节点函数、节点工厂与编译
 
-- `add_edge(a, b)`：完成 a 后进入 b。
-- `add_conditional_edges(a, router, mapping)`：a 完成后用 router 读取 State，再按返回值映射下一站。
-- router 是选择函数；它不应该被误读为另一个模型自动决策步骤。
-- `compile()` 把定义装配成可执行图，不会因此跑业务查询或创建数据库表。
+`add_node()` 注册工作函数，`add_edge()` 添加固定转移，`add_conditional_edges()` 注册选择函数和映射。选择函数读取 State 并返回下一站标记。
 
-Aiden 的 [graph.py](../backend/app/agent/graph.py) 中 `build_support_graph()` 装配节点工厂、八个单工具 `ToolNode` 和条件边，最后 `compile(name="aiden_support")`。按配置还可 `with_config` 绑定观测回调。在线路由为每条需要生成的消息构建一次图，不是启动时创建一个共享持久化聊天实例。
+项目中的 `make_recognize_intent(json_model)`、`make_dispatch_tool_call(evaluation)` 等是节点工厂：先接收依赖，再返回实际节点函数。这样的组织把模型客户端、历史来源、保存方式与单次运行数据分开。
 
-## 4. 项目 State 的四组职责
+[graph.py](../backend/app/agent/graph.py) 的 `build_support_graph()` 创建模型与各节点，为静态工具分别建立 `ToolNode`，最后 `compile(name="aiden_support")`。配置启用观测时，编译对象通过 `with_config()` 绑定回调。在线入口每条需要生成的消息构建一次图；编译阶段不执行订单查询或创建业务表。
 
-| 字段组 | 作用 | 信任边界 |
+## 4. Aiden State 的字段职责
+
+| 字段组 | 主要字段 | 谁维护 |
 | --- | --- | --- |
-| `conversation_id`、`assistant_message_id`、`user_id` | 定位会话、占位回复和认证身份 | 路由提供，SQL仍检查归属 |
-| `requests`、`request_index`、`request_results` | 有序诉求、当前项与已冻结结果 | 模型拆分后经过schema和来源校验 |
-| `allowed_tools`、`authorized_order_no`、退款字段 | 当前项授权与流程事实 | 服务端复核，不直接采信模型工具名 |
-| `messages`、`answer`、`citations`、`low_confidence` | 调用消息、最终回答与质量结果 | 草稿和最终保存内容有区别 |
+| 请求定位 | conversation_id、assistant_message_id、user_id | HTTP 入口传入认证身份与消息定位 |
+| 有序诉求 | requests、request_index、request_results | 识别、逐项路由和收尾节点 |
+| 当前授权 | allowed_tools、authorized_order_no、order_lookup_pending | 服务端路由及工具后处理 |
+| 退款阶段 | refund_phase、refund_reason、refund_policy_id、refund_policy_snapshot、refund_authorized | 退款核单、政策和确认流程 |
+| 调用记录 | messages、query_cache、pending_cache_key | 消息 reducer、派发和后处理 |
+| 回答与保存 | answer、citations、low_confidence、retrieval_snapshots、refund_pending | 证据、生成与保存节点 |
 
-完整字段见 [state.py](../backend/app/agent/state.py) 的 `SupportState`。不要把 SQLAlchemy Session 放进 State：节点在短操作内读取普通数据，关闭连接后再等待模型。
+State 内使用普通数据，不保存 SQLAlchemy Session。节点用短数据库操作取得数据，关闭 Session 后再等待模型。数据归属仍在工具和仓储层按可信 `user_id` 过滤。
 
-## 5. 多诉求循环，而不是模型自主工具循环
+## 5. 项目的主图
 
 ```mermaid
 graph TD
-    start["START"] --> load["load_context"]
-    load --> recognize["recognize_intent"]
-    recognize --> route["route_intent 当前项授权"]
-    route --> dispatch["dispatch_tool_call 服务端构造"]
-    route --> finish["finish_request 冻结当前项"]
-    dispatch --> tool["对应单工具 ToolNode"]
-    dispatch --> after["缓存命中进入 after_tools"]
-    tool --> after
-    after --> dispatch
-    after --> assess["assess_knowledge"]
-    after --> finish
-    assess --> finish
-    finish --> route
-    finish --> generate["generate 整轮答复"]
-    generate --> save["save_answer"]
-    save --> done["END"]
+    Start["START"] --> Load["load_context"]
+    Load --> Recognize["recognize_intent"]
+    Recognize --> Route["route_intent 当前项授权"]
+    Route -->|有权限| Dispatch["dispatch_tool_call"]
+    Route -->|直接答复| Finish["finish_request"]
+    Dispatch -->|执行| Tool["run 工具节点"]
+    Dispatch -->|缓存| After["after_tools"]
+    Dispatch -->|拒绝| Finish
+    Tool --> After
+    After -->|继续查询| Dispatch
+    After -->|知识结果| Assess["assess_knowledge"]
+    After -->|本项完成| Finish
+    Assess --> Finish
+    Finish -->|下一项| Route
+    Finish -->|全部完成| Generate["generate"]
+    Generate --> Save["save_answer"]
+    Save --> End["END"]
 ```
 
-图展示可选路径，不表示每次全部执行。入口识别最多四项，`route_intent()` 每次只处理 `requests[request_index]`。工具结果由 `finish_request()` 冻结进 `request_results`，再推进索引；还有下一项就回到授权节点，否则统一生成回答。这样一项澄清或拒答仍能保留位置，不吞掉其他项。
+图中的工具节点归纳八个具体 `run_<name>` 节点；可选路径由以下条件函数选择：
 
-源码：[nodes/intent.py](../backend/app/agent/nodes/intent.py) 的 `make_recognize_intent()` / `route_intent()`；[nodes/request.py](../backend/app/agent/nodes/request.py) 的 `finish_request()`；[graph.py](../backend/app/agent/graph.py) 的 `route_next_request()`。
+| 条件函数 | 读取条件 | 下一站 |
+| --- | --- | --- |
+| `route_after_intent` | 是否有工具权限 | dispatch_tool_call / finish_request |
+| `route_dispatched_tool` | 缓存命中、唯一白名单、静态工具映射 | after_tools / 对应工具 / finish_request |
+| `route_after_tools` | 是否继续查询、当前项是否有知识结果 | dispatch_tool_call / assess_knowledge / finish_request |
+| `route_next_request` | 索引是否仍在请求列表范围 | route_intent / generate |
 
-同一项也可能连续查询：先读本人订单，再核验所选目标或查退款政策。`after_tools()` 根据真实结果设置下一步权限；同轮相同调用命中缓存时不重复访问工具。**这些循环由服务端业务条件驱动，生成模型不决定下一步工具。**
+`generate → save_answer → END` 是固定收尾链。
 
-## 6. ToolNode 与 InjectedState
+## 6. 有序多诉求与同项连续查询
 
-`ToolNode` 消费消息中的调用记录并执行工具，产生关联的 `ToolMessage`。项目每个 ToolNode 只注册一个工具，`handle_tool_errors=False`；工具自己的受控错误返回与未处理异常是不同层次，后者会进入路由的流式错误处理。
+`make_recognize_intent()` 输出最多四项，保持本轮用户表达顺序。每项记录实际字段 `cofidence`、业务目标、补全问题、原话片段及编号。`route_intent()` 每次处理 `requests[request_index]`。
 
-[registry.py](../backend/app/services/tools/registry.py) 静态登记工具；[nodes/tools.py](../backend/app/agent/nodes/tools.py) 的 `make_dispatch_tool_call()` 仅在白名单唯一且合法时合成调用参数。`route_dispatched_tool()` 再选择对应 `run_<name>` 节点。
+`finish_request()` 将当前项工具事实、引用、检索快照、澄清或受控失败冻结到 `request_results`，清空本项权限并推进索引。某项查无结果或需要澄清仍占据自己的回答位置。未捕获异常会传播到路由的 error 处理。
 
-[customer.py](../backend/app/services/tools/customer.py) 中 `InjectedState("user_id")` 把可信身份从图状态注入工具；它不是让模型填写 user_id。即使图已做授权，工具仓储仍必须按本人数据筛选。退款工具还注入确认授权和消息主键，详见 [Agent 实现详解](Agent实现详解.md)。
+同项也可多次经过派发：
 
-## 7. 执行事件、模型片段与 SSE 是三层
+- 查最近一单物流：本人订单查询确定首笔，再查物流。
+- 历史候选选择：重查本人近期订单核对所选目标，再读取详情/物流。
+- 单商品退款：核本人订单及原因，再查当前有效政策；跨轮确认后提交。
 
-在线入口 [conversations.py](../backend/app/api/routes/conversations.py) 的 `stream_message()` 调用 `graph.astream_events(..., version="v2")`。事件可包含节点链开始/结束、模型与工具事件、业务自定义事件。
+这些转移由 `after_tools()`、[order_selection.py](../backend/app/agent/order_selection.py)、[refund.py](../backend/app/agent/refund.py) 的业务分支决定。下一项引用本轮前项的规范订单列表时，路由可使用已冻结候选。
 
-1. `make_generate()` 调用 `model.astream`，只抽取可显示正文并派发 `support_answer_delta`。
-2. 路由只消费来自 `generate` 节点的这个自定义事件，转成 `delta`；不会把所有模型片段一概转发。
-3. `make_save_answer()` 完成最终正文与引用提交；路由收到 `save_answer` 的 `on_chain_end` 后发送 `final`。
+`query_cache` 复用本轮相同工具名和参数的结果，命中时合成关联消息并进入 after_tools。缓存实现没有只读工具过滤；副作用去重仍由退款/工单持久层负责。
 
-受控 `support_progress` 和顶层工具开始事件由 [sse.py](../backend/app/api/sse.py) 的 `progress_payload()` 转成 `progress`。进度不包含工具参数、结果或推理内容。
+## 7. 单工具 ToolNode 与可信上下文
 
-完整协议为 `start/progress/delta/final/handoff/done/error`。`delta` 是草稿；`final` 用 `text` 和 `citations` 替换草稿；正常结束发 `done`，错误发 `error`，两者互斥。当前后端不另发 `citations` 事件。
+[registry.py](../backend/app/services/tools/registry.py) 注册八个静态工具。每个执行节点只有一个工具，配置 `handle_tool_errors=False`；派发节点仅在唯一合法白名单下构造 `AIMessage.tool_calls`。
 
-## 8. 持久化不是 checkpoint
+`ToolNode` 读取调用，执行工具，生成关联 `ToolMessage`。`InjectedState("user_id")` 等字段由图传入，模型不填写身份。工具内部将已捕获故障转换为受控 JSON error，未捕获异常继续向上传播。
 
-当前编译没有配置 checkpointer。图 State 是一次执行内的工作数据；跨请求历史来自 MySQL：
+退款写入还要求已保存的确认上下文、本轮精确“确认提交”、当前政策快照和 SQL 事务复核。工单、退款申请和会话人工队列分别有独立业务处理，详见 [tools](tools.md) 与 [售后与工单](售后与工单.md)。
 
-```text
-create_message_pair → 用户消息+助手占位行
-→ load_context / recent_messages → 本轮 State
-→ generate → save_answer / finish_assistant_message
-→ 后续请求重新读取历史和退款 workflow_state
-```
+## 8. 三层流式事件
 
-源码：[chat.py](../backend/app/persistence/mysql/chat.py) 的 `create_message_pair()` / `recent_messages()` / `finish_assistant_message()`；[nodes/context.py](../backend/app/agent/nodes/context.py) 的 `make_load_context()` / `make_save_answer()`。
+1. **模型流：** `make_generate()` 调用 `model.astream()`，抽取可显示正文。
+2. **图事件：** 节点派发 `support_answer_delta`；`astream_events(version="v2")` 还产生节点、模型、工具执行事件。
+3. **HTTP SSE：** [conversations.py](../backend/app/api/routes/conversations.py) 只将 generate 内该自定义事件转为 delta；受控进度经 [sse.py](../backend/app/api/sse.py) 的 `progress_payload()` 转为 progress。
 
-这不是“断线后从最后一个图节点自动恢复”。已完成且相同幂等键/原文的请求重放数据库最终回答；尚未完成的取消按数据库状态收尾。未来若学习 checkpointer、interrupt、time travel，应先理解它们需要额外配置，不能写成项目已有能力。
+保存节点完成后才发送带正文与引用的 final。客户端以 final 替换 delta 草稿；正常结束 done，失败 error。当前事件为 start/progress/delta/final/handoff/done/error，后端没有独立 citations 事件。
 
-## 9. 排查与深入阅读
+生成时引用缺失或越界可改变最终正文，草稿已实时显示。排查时分别看模型片段、图执行事件和 SSE，避免把任意模型事件直接当浏览器输出。
 
-| 现象 | 先读哪里 |
+## 9. 跨请求历史如何保存
+
+当前图编译没有配置 checkpointer。跨请求数据由 MySQL 管理：
+
+1. `create_message_pair()` 原子保存用户原文和助手占位。
+2. `recent_messages()` 按归属和字符预算读取有限历史，`make_load_context()` 转为消息并恢复上一条助手的退款阶段。
+3. 图处理后，`make_save_answer()` 调 `finish_assistant_message()` 保存最终正文、引用、快照和必要状态。
+4. 下一轮重新读取数据库，创建新的图运行。
+
+相同 `clientMessageId` 与原文的完成请求直接重放 `start → final → done`。错误/中断重生成仅限最新用户轮等条件，图不会从某个已执行节点自动续跑。
+
+取消未保存请求时用空正文 stopped 收尾，草稿不落库；终态闸门保护已保存 complete。取消不撤销工具先前已提交的业务写入。源码见 [chat.py](../backend/app/persistence/mysql/chat.py) 与 [context.py](../backend/app/agent/nodes/context.py)。
+
+## 10. 阅读与排查路径
+
+| 现象 | 检查入口 |
 | --- | --- |
-| 没进入工具节点 | `route_intent` 的授权、`route_after_intent` 的条件 |
-| 连续查单或物流 | `after_tools`、[order_selection.py](../backend/app/agent/order_selection.py) 与 [order_routing.py](../backend/app/agent/order_routing.py) |
-| 一项失败但其他项有回答 | `finish_request` 和 `make_generate` 的按项组合 |
-| 有delta但最终是拒答 | `make_generate` 的引用校验，不把草稿当最终事实 |
-| 断线后状态异常 | `stream_message` 的finally和 `finish_assistant_message` 的终态闸门 |
-| 评估没有写业务库 | `build_support_graph(evaluation=...)` 与节点工厂的评估边界 |
+| 没进入工具 | route_intent 权限 → route_after_intent → dispatch 参数条件 |
+| 同项反复核单 | after_tools、order_lookup_mode、order_selection 的候选复核 |
+| 历史确认未识别 | load_context 的 refund_context → recognize_intent 的历史条件 |
+| 知识拒答 | assess_knowledge → make_generate 引用校验 |
+| 有草稿，无最终正文 | generate → save_answer → 路由 on_chain_end 与数据库终态 |
+| 评估不写数据库 | build_support_graph(evaluation=...) 的历史/保存替换及写入闸门 |
 
-评估可替换历史/保存边界，默认禁止业务写工具；执行同一个图或看到依赖调用不代表真实服务已验收。进阶学习参考 [LangGraph 概览](https://docs.langchain.com/oss/python/langgraph/overview)、[Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)、[持久化](https://docs.langchain.com/oss/python/langgraph/persistence)。
+评估默认禁止业务写工具；启用写评估还要求隔离环境和 eval_ 账号。进一步学习持久化 checkpoint、interrupt、time travel 时，可从官方 [概览](https://docs.langchain.com/oss/python/langgraph/overview)、[Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)、[持久化](https://docs.langchain.com/oss/python/langgraph/persistence) 阅读，并与当前 MySQL 消息生命周期分别理解。

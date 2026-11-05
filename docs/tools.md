@@ -1,53 +1,137 @@
-# Aiden 客服工具系统
+# Aiden 客服工具：契约、授权与执行
 
-本文记录当前后端实际接入的工具、意图路由和执行边界。工具通过 [`registry.py`](../backend/app/services/tools/registry.py) 静态登记，由 [`graph.py`](../backend/app/agent/graph.py) 装配为 LangGraph 节点；目前没有 MCP Server 或运行时动态发现。
+阅读入口：[LangChain](LangChain.md) 的工具基础 → 本文 → [Agent 实现详解](Agent实现详解.md)。语义输入见 [语义识别与意图路由前置层](语义识别与意图路由前置层.md)，业务 API 见 [售后与工单](售后与工单.md)，检索见 [RAG](RAG.md)。
 
-## 已注册工具
+## 1. 工具的三个组成部分
 
-| 工具 | 服务端传入的业务参数 | 数据和结果 | 限制 |
+工具包含名称、参数 schema 和执行函数。`@tool` 将 Python 函数包装成 LangChain `BaseTool`；本项目工具在后端进程内执行，内部再访问 MySQL 或检索服务。HTTP 路由负责网络入口，工具负责图中的业务能力，两者层级不同。
+
+框架可通过 `bind_tools()` 把工具描述提供给模型。Aiden 当前采用服务端静态注册与意图白名单：识别模型输出受限语义，服务端合成 `AIMessage(tool_calls=...)`，单工具 `ToolNode` 执行并产生同一 `tool_call_id` 的 `ToolMessage`。当前没有模型自主 ReAct 规划、MCP Server 或动态工具发现。
+
+`InjectedState` 将图中身份、会话和助手消息等字段注入工具，不放入让模型填写的业务参数。它解决上下文传递；数据授权还依赖 SQL 归属和事务复核。
+
+| 层次 | 问题 | 代码 |
+| --- | --- | --- |
+| 静态注册 | 系统有哪些能力 | [registry.py](../backend/app/services/tools/registry.py)：`SUPPORT_TOOLS` |
+| 本项授权 | 当前请求允许哪个能力 | [nodes/intent.py](../backend/app/agent/nodes/intent.py)：`route_intent` |
+| 参数派发 | 工具参数来自哪里 | [nodes/tools.py](../backend/app/agent/nodes/tools.py)：`make_dispatch_tool_call` |
+| 工具与仓储 | 当前身份能否读写这些数据 | [services/tools](../backend/app/services/tools/)、[MySQL 仓储](../backend/app/persistence/mysql/) |
+
+## 2. 从白名单到工具结果
+
+1. `route_intent()` 复核当前项的固定意图/目标组合、置信度、原话及业务阶段。
+2. 派发要求白名单恰好一个且已注册；参数由已核验 State 构造。
+3. 未命中缓存时合成调用，图选择 `run_<name>` 节点。
+4. 每个节点为 `ToolNode([tool], handle_tool_errors=False)`，注入可信上下文后执行。
+5. 工具在短 Session 内取得普通业务数据，返回 JSON 字符串；不向模型传 ORM、连接或原始异常。
+6. `after_tools()` 记录结果、收回权限；核单、政策等分支可授权下一次确定查询。
+7. `finish_request()` 冻结本项事实，图处理下一项，最终按顺序回答并保存。
+
+`status=ok, found=false` 表示没有匹配业务数据；知识空结果使用 `results`，退款政策使用 `policies`。工具自己捕获并转换的 `error` 是受控结果；未捕获异常会从 `ToolNode` 传播，使整图进入 SSE error。
+
+### 本轮缓存的准确含义
+
+派发以排序后的 `name+args` JSON 为键，复用 `query_cache` 中已执行结果；命中时合成调用及关联结果，直接进入 `after_tools`。缓存仅存于本轮图，覆盖已执行的注册读写工具。消息重试、退款申请与工单写入的幂等分别由持久层实现。
+
+## 3. 八个静态工具的完整导航
+
+| 工具与位置 | 业务参数 | 主要返回内容 | 约束 |
 | --- | --- | --- | --- |
-| `query_order` | 可选 `order_no` | 本人订单、状态、金额和购买时的商品快照 | 不传订单号时最近最多 5 笔 |
-| `query_logistics` | 必填 `order_no` | 本人订单的包裹、承运商和物流节点 | 先按本人订单校验归属 |
-| `search_faq` | 必填 `question` | Milvus 检索已向量化知识块，再回 MySQL 取得原文和引用信息 | 商品与政策咨询；结果须与问题相符才能回答。检索结果只是说明材料，不构成提交退款的依据 |
-| `query_after_sale` | 可选 `request_no`、`order_no` | 本人退款、退货、换货申请的类型、状态、原因、金额和时间 | 两编号同时传入时取交集；不传时最近最多 5 条 |
-| `query_refund_policy` | 服务端核验的 `order_no` | 本人订单当前有效商家退款政策的 ID、名称、版本、正文与 `snapshot` | 只读；订单号来自服务端已核验上下文，模型不能指定；快照绑定政策内容及生效边界 |
-| `submit_after_sale` | 服务端核验的 `order_no`、`reason`、`policy_id`、`policy_snapshot` | 提交正式退款申请（`after_sale_requests.policy_reference` 记为政策 ID），返回申请号与待审核状态 | 仅单商品订单；上一条助手保存同订单、原因、政策 ID 和快照的确认，本轮用户原文为“确认提交”；写入层复核当前政策及快照，同 ID 修改也拒绝旧确认 |
-| `create_ticket` | `issue_type`、`description` | 在 `tickets` 表登记一条状态为 `open` 的工单，返回工单号和是否已存在 | 仅用于投诉、无法直接办理的售后异常及人工请求，不代表售后申请 |
-| `query_ticket` | 可选 `ticket_no` | 本人工单的类型、描述、状态及创建、解决时间 | 不传工单号时最近最多 5 条 |
+| [customer.py](../backend/app/services/tools/customer.py)：`query_order` | 可选 `order_no` | `status`、`found`、`orders`；状态、金额、币种、时间、购买时商品快照 | 本人订单；省略编号最近最多五笔；编号最长 64 |
+| 同文件：`query_logistics` | 必填 `order_no` | `found`、`shipments`；包裹、承运商、运单、状态和按时间排列的轨迹 | 先查本人订单；有订单无包裹与未找到订单区分 |
+| 同文件：`search_faq` | `question`，工具签名另支持可选 `category` | `results`；编号、知识块、来源、正文、精排分 | 在线派发只传补全问题；工具问题最长 500 字符；公共知识无用户过滤 |
+| [after_sale.py](../backend/app/services/tools/after_sale.py)：`query_after_sale` | 可选 `request_no`、`order_no` | 本人申请类型、状态、原因、金额、时间 | 两编号同时存在时取交集；省略时最近最多五条 |
+| [after_sale_submit.py](../backend/app/services/tools/after_sale_submit.py)：`query_refund_policy` | `order_no` | `policies` 中政策 ID、名称、版本、正文和快照 | 仅服务端 policy 阶段的已核验订单；复用 `preview_request()` |
+| 同文件：`submit_after_sale` | `order_no`、`reason`、`policy_id`、`policy_snapshot` | 申请号、待审核状态、`already_exists`，或受控失败 | 单订单商品行、保存确认、本轮精确确认、现行政策快照和事务复核 |
+| [ticket_create.py](../backend/app/services/tools/ticket_create.py)：`create_ticket` | `issue_type`、`description` | 工单号、open 状态、类型、`already_exists` | 类型限定售后异常/投诉/人工请求；在线描述取本轮动作原话 |
+| [ticket_query.py](../backend/app/services/tools/ticket_query.py)：`query_ticket` | 可选 `ticket_no` | 本人工单类型、描述、状态、创建与解决时间 | 省略编号最近最多五条；不新建工单 |
 
-`query_order`、`query_logistics`、`query_after_sale`、`query_refund_policy`、`query_ticket` 的 `user_id` 从已认证的 LangGraph 状态注入，模型不能填写。`submit_after_sale` 还注入会话、助手消息和确认授权；服务端写入层独立校验上一轮保存的确认状态（阶段、订单号、原因、政策 ID 与政策快照）、本轮确认原文、政策当前有效且完整快照仍匹配、订单与商品归属。同 ID 原地修改政策也须重新核验并再次确认。`search_faq` 读取公共知识，不按用户过滤。工具实现在 [`services/tools`](../backend/app/services/tools/)，事务写入位于 [`service_workflow.py`](../backend/app/persistence/mysql/service_workflow.py)。`query_refund_policy` 与用户页面的售后预览 API 复用同一个 `preview_request()`，只读本人订单当前有效的退款政策；它也是对话流程读取 `policies` 表的唯一入口，未核验订单不查询。
+身份查询工具注入 `user_id`；退款提交还注入 `conversation_id`、`assistant_message_id`、`refund_authorized`；工单登记注入身份与两个消息定位字段。知识结果的 `sourceUrl` 对 Markdown 指向 `/api/knowledge/source/{chunkId}`，最终引用还需证据闸门和生成校验。
 
-## 单轮多请求如何处理
+对话读取业务退款政策的入口是 `query_refund_policy`。`policy.py` 中的 `query_policy` 未加入静态注册表。知识 FAQ 用于解释规则，提交依据来自业务政策与快照。
 
-`recognize_intent` 一次把当前消息拆成按用户表达顺序排列的 `requests`，每项都有固定意图、处理目标、独立补全问题、业务编号、置信度和澄清状态。Pydantic 校验字段、枚举和最多四项的上限；超出上限会要求用户分批发送。不能识别的单项保留在答复中并要求补充，其他项继续处理。相同诉求即使被重复识别，相同查询参数的只读工具调用也只执行一次。
+## 4. 教学：只读工具如何形成调用闭环
 
-图按列表顺序逐项路由和执行：订单/物流先做原有订单号来源或本人近期订单列表核验，再执行当前项获准工具；售后申请、政策、工单和商品知识可在同一轮分别查询。每项工具结束后收回权限，再处理下一项。某项缺编号、查无结果、工具报错或知识证据不足，不中止其他独立请求。最终答复按原顺序逐项给出结果或明确的澄清、空结果、失败说明；商品知识仍校验引用编号。
+下面仅展示消息关联，不访问模型和数据库，结果为教学常量：
 
-## 九类意图与目标
+```python
+"""演示服务端合成工具调用及其结果关联。"""
+from langchain_core.messages import AIMessage, ToolMessage
 
-| 意图 | 当前处理方式 |
+call = {"name": "query_order", "args": {}, "id": "demo-call", "type": "tool_call"}
+request_message = AIMessage(content="", tool_calls=[call])
+result_message = ToolMessage(
+    content='{"status":"ok","found":false,"orders":[]}',
+    name="query_order",
+    tool_call_id="demo-call",
+)
+```
+
+真实链路中调用由 `make_dispatch_tool_call()` 产生，结果由工具执行产生；仅构造消息无法证明查询发生。实际 `query_order()` 会规范化编号，在 Session 内调用 [queries.py](../backend/app/persistence/mysql/queries.py) 的 `list_user_orders()`，序列化订单和商品后关闭 Session。金额用字符串避免浮点表达，时间按 UTC 约定加 `Z`；业务结果不包含用户 ID、数据库主键和员工 ID。
+
+订单来源与数据归属分别检查：模型提取编号先过原话/候选校验，仓储再把订单号和 `user_id` 一同放入 SQL 条件。不存在与属于他人的订单均表现为空结果，不向当前用户泄露所有者。
+
+## 5. 意图到能力的映射
+
+一轮识别最多四项，保留用户顺序。`SupportRequest` 的实际置信度字段为 `cofidence`；非闲聊低于 0.55 关闭业务工具，通过后继续核对来源和授权。
+
+| 意图 | 当前处理目标与能力 |
 | --- | --- |
-| `order` | `query_order`；目标不明确时先列本人近期订单供选择 |
-| `logistics` | `query_logistics`；必要时先用 `query_order` 核验本人订单目标 |
-| `product` | `search_faq`，根据实际召回证据回答并标注引用 |
-| `refund_return` | 查规则用 `search_faq`；查已提交申请用 `query_after_sale`；查已有工单用 `query_ticket`；办理退款时核对本人订单、单件商品和用户原因，再用 `query_refund_policy` 取本人订单当前有效的退款政策，只有政策正文覆盖用户陈述的原因才询问是否正式提交申请 |
-| `after_sales` | 查规则用 `search_faq`；查售后申请或工单分别用 `query_after_sale`、`query_ticket`；要求处理时登记工单 |
-| `complaint` | 查已有工单用 `query_ticket`，要求处理时用 `create_ticket` |
-| `human` | 查已有人工请求工单用 `query_ticket`；明确要求转人工时进入会话人工队列，不调用 `create_ticket` |
-| `smalltalk` | 直接简短回答，不调用业务工具 |
-| `other` 或低置信度 | 说明支持的服务，请用户补充问题，不开放工具 |
+| `order` | 查本人订单；目标不足先列真实候选 |
+| `logistics` | 查物流；最近一笔或历史列表选择可先查本人订单 |
+| `product` | `search_faq`，检索后核验证据与引用 |
+| `refund_return` | 规则用知识检索，申请进度用 `query_after_sale`，工单进度用 `query_ticket`；办理新申请走专用退款/页面流程 |
+| `after_sales` | 规则、申请、工单分别查询；明确登记处理时 `create_ticket` |
+| `complaint` | 查工单或按本轮明确动作登记投诉工单 |
+| `human` | 查已有工单，或明确转人工后在最终保存时进入会话人工队列 |
+| `smalltalk` | 无业务工具，结合有限历史简短回答 |
+| `other` | 无工具，引导补充服务目标 |
 
-未说明具体工单类型的“查询工单”“我的工单”“工单进度”等通用查询归入 `after_sales + ticket_status`。未提供工单号时，`ticket_no=null`，不因缺编号要求澄清，直接用 `query_ticket` 查询本人最近至多 5 条工单；提供完整工单号时按编号查询。该查询不会新建工单、提交售后申请或转入人工队列。
+通用“查询工单/我的工单/工单进度”归 `after_sales + ticket_status`。没有工单号可直接查询最近五条，不因缺号强制澄清。它不会提交售后、登记工单或转人工。
 
-拆分器只能返回固定意图和目标，不能指定工具名或用户身份。`route_intent` 对每项检查意图与目标组合，在服务端计算工具白名单；`dispatch_tool_call` 构造参数并复用本轮相同查询结果。售后办理保留 `create_ticket` 内部目标，但首次表达只进入核对，不直接写入。单商品退款先核本人订单、原因和商家政策，给出固定确认文本后，本轮用户原文必须是“确认提交”；写入层复核紧邻助手保存的阶段、订单号、原因、政策 ID 与快照。政策变化使旧确认失效，仅保留订单和原因供用户回复“重新核验”后重新查询并再次确认。无有效政策时仅给带订单及原因的页面政策核对/咨询路径，不承诺页面能提交，并记录 `refund_policy_unavailable`。多商品退款、退货和换货核验本人订单后转 `/app/service?orderNo=...&requestType=...`，可附已核验原因；订单追问保留申请类型。拒绝时不写入；客户端同一消息重试由助手消息 ID 幂等重放。只有最终回答写入助手消息；SSE 仍使用 `start`、`delta`、`done`、`error`，知识引用另用 `citations` 事件。
+`refund_return + create_ticket` 中的目标名是专用办理流程入口，不对应同名工单工具。`human + other` 在普通 other 回退前处理，进入人工队列无需调用 `create_ticket`。一轮最多尝试登记一项工单；某项受控失败可冻结后继续其他项，未捕获异常仍可终止图。
 
-## 数据和操作边界
+## 6. 退款写入：读取、确认、提交
 
-- 订单、售后申请和工单查询在 SQL 中同时按当前用户过滤。不存在与属于其他用户的业务编号均返回相同的空结果；工具不向模型返回用户 ID、数据库主键或员工 ID。
-- 知识类政策回答依据 `search_faq` 本轮召回知识块及引用；检索失败、证据不足或政策条件无法确认时不编造退款资格、金额或时效。申请写入依据仅为有效商家政策及提交时匹配的快照，不接受旧 `rag:` 引用授权。对话退款还要求政策正文覆盖用户原因；无有效政策时对话和页面都不能正式提交。`query_policy` 未注册给对话 Agent，不能描述成它执行了政策核验。
-- `create_ticket` 写入前核验会话及助手消息归属，用助手消息 ID 派生稳定工单号。它只创建工单，不把会话改成 `waiting` 或 `staff`。员工工单接手、处理和关闭通过专用 API 完成；会话接管仍是独立流程。
-- `messages.workflow_state` 由迁移 `0007_refund_dialogue_state` 新增，保存售后对话阶段、申请类型、已核验订单号与原因；退款确认阶段另保存政策 ID 和快照。消息 API 不返回此字段。回复成功入库时与助手文本同事务保存，下一轮只接受紧邻本轮用户消息的上一条助手状态。页面 POST 必填 `policySnapshot`，详见售后 API 文档。
-- 数据库 Session 只在各工具的短操作内打开。数据库、向量服务或 Milvus 异常转成通用错误结果；`search_faq` 不在向量服务故障时静默退回关键词检索。错误结果不包含 SQL、堆栈或连接信息。
+### 6.1 先核订单和原因
 
-数据库结构与演示数据见 [`数据层.md`](数据层.md)；知识检索链路见 [`RAG.md`](RAG.md)；测试样例见 [`测试回答.md`](测试回答.md)。
-售后申请与工单 API、状态和外部支付边界见 [`售后与工单.md`](售后与工单.md)。
+[refund.py](../backend/app/agent/refund.py) 的 `_route_refund_request()` 进入订单核验。原因取本轮连续原话片段，完整保留否定、假设、程度、时间和对象限定。申请类型未知时先追问。
+
+`_refund_order_result()` 核对本人订单。退货、换货或订单包含多个商品行时提供 `/app/service?orderNo=...&requestType=...` 页面链接，可附已核验原因；候选选择保留原申请类型。单商品退款缺原因先追问，齐备后查询政策。
+
+### 6.2 政策匹配与固定确认
+
+`query_refund_policy()` 复用 [service_workflow.py](../backend/app/persistence/mysql/service_workflow.py) 的 `preview_request()`，只取本人订单当前有效商家政策。
+
+`_applicable_refund_policy()` 去空白、标点后检查原因是否为正文子串。近义表述可能漏匹配，否定、排除条件或不同对象中的文字可能误匹配，后续申请仍待审核。无覆盖依据时关闭写工具，提供核对/咨询路径并记录 `refund_policy_unavailable`；对话和页面正式提交均要求有效政策。
+
+匹配后由生成节点附固定确认话术，正文与 `workflow_state` 同事务保存订单、原因、政策 ID 和完整快照。下一轮只从紧邻用户消息的上一条助手保存状态重建上下文。模型识别 agree 只构成语义输入。
+
+### 6.3 提交时再次复核
+
+派发要求 confirm 阶段和 `refund_authorized`，校验政策 ID 后从 State 取全部参数。工具按本人订单查商品行，用会话和助手消息派生稳定 `dialogue:` 幂等键；事务调用 `submit_request()`。
+
+持久层检查订单与商品归属、订单状态、确认信息、政策当前生效及快照，并要求最近用户原文去首尾空白后精确为“确认提交”。`policy_snapshot()` 绑定 ID、key、名称、版本、正文、启用状态和生效边界；同 ID 原地更新也使旧确认失效。政策变化后清除旧政策与确认，只保留订单/原因，用户回复“重新核验”后重新读取并再次确认。
+
+重复申请有提交键与未结束申请复核。申请创建仅处于待审核，审核通过也不代表外部支付已退款。
+
+## 7. 工单、人工队列、消息重试
+
+`create_user_ticket()` 核对会话和助手消息归属，以助手消息派生稳定工单号。登记只写待处理工单，不把会话改成 waiting/staff；员工处理由专用 API 完成。人工队列是独立会话状态流程，保存最终回答时提交，SSE 可发 `handoff`。
+
+`clientMessageId` 用于用户消息对重试：完成时重放、生成中冲突、错误/中断仅满足最新轮条件时重生成。写工具另用助手消息派生业务幂等键，分别处理消息去重与副作用去重。
+
+当前 SSE 为 `start`、`progress`、`delta`、`final`、可选 `handoff`、`done` 或 `error`。`final` 携最终正文与引用替换草稿；取消后的消息收尾和业务写入状态见 [Agent 实现详解](Agent实现详解.md)。
+
+## 8. 按故障定位源码
+
+| 现象 | 读取位置与检查点 |
+| --- | --- |
+| 工具未执行 | `route_intent` 的目标、置信度、原话、确认阶段 → 派发唯一白名单 → `run_<name>` |
+| 订单/物流没有匹配 | `order_routing.py` 的来源 → `order_selection.py` 的本人候选 → `queries.py` 归属条件 |
+| 知识无答案 | `search_faq` 返回状态 → 检索/精排 → `assess_knowledge` → 生成引用校验 |
+| 退款旧确认被拒 | `submit_request` 的现行政策与快照；重新核验后再次确认 |
+| 重发产生冲突 | `chat.py` 的 `create_message_pair`；确认是否完成、仍在生成或已有后续用户轮 |
+| 服务失败 | 区分工具受控 error payload 与未捕获异常，后者可能整图 error |
+
+工具向模型返回受控业务数据和错误消息，向量服务故障返回查询错误。数据库结构见 [数据层](数据层.md)，检索链路见 [RAG](RAG.md)，场景素材见 [测试回答](测试回答.md)。

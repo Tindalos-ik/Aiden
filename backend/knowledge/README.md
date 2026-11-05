@@ -1,21 +1,57 @@
 # 知识文档目录
 
-本目录存放离线建库（RAG）的演示 Markdown，不是可直接全量导入的正式业务政策库。可复现 remote 准备步骤统一见 [`frontend/README.md` 的「本地启动」](../../frontend/README.md#本地启动)。
+本目录保存 RAG 离线建库和评估使用的演示 Markdown，涵盖商品规格、购物问答、配送、会员和售后。remote 环境准备见 [前端启动说明](../../frontend/README.md)。
 
-- 本轮演示唯一 Markdown 清单：**`商品FAQ.md`**，全文件都是示例，包括保修/换码口径；业务授权须由商家核准的有效 `policies` 与员工审核确认。
-- **不导入**：`README.md`、`退货政策.md`、`售后手册.md`、`product-faq.md`、`product-specs.md`、`returns-policy.md`、`after-sales-manual.md`、`billing-shipping.md`、`member-benefits.md`。中英文及不同主题版本未在本轮统一，不用全量导入掩盖冲突。
-- 主路径：在 `backend/` 显式执行 `python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'`；现有 CLI 没有 `--file`，这里使用精确单文件 glob。员工单文档入口也可指定 `商品FAQ.md`，不要执行 `import-markdown-all`。
-- FAQ 表导入为独立可选阶段，`import-faq` 会导入所有 active 行，须先只读审阅范围。Markdown 不自动变成 `policies`。
-- 基线为 bge-small-zh-v1.5 / 512 维 / max_seq_tokens=512，新集合 `knowledge_demo_bge_small_512`；示例 BGE-M3 / 1024 属于另一配置。新集合必须配独立新演示库；旧 MySQL 的 vectorized 状态不会因改集合名自动重建。
-- 目录位置可通过环境变量 `RAG_KNOWLEDGE_DIR` 修改，相对路径按 `backend/` 解析。
-- 切分按 Markdown 标题层级进行，因此文档应使用规范的 `#` / `##` / `###` 标题组织章节：
-  章节标题会作为该块没有天然问题时的问法（`questions`），上级标题路径会成为 `category`。
-- 大表格建议使用标准 Markdown 表格语法（表头 + 分隔行），导入时按行分块并逐块复制表头。
-- 本目录中的政策、FAQ 和售后手册均为演示/建库示例，不代表已获授权的喵购商城正式政策；同目录中英文本可能存在退款时效、换货与运费责任冲突，不能仅因导入成功就将检索片段当作已生效条款。正式上线前须业务逐项核准并统一清理冲突版本。
-- 检索到本目录内容只表示「库里有一条示例说明」，不构成提交退款、退货或换货的授权，也不代表审核会通过；退款能否提交、能否通过取决于商户已生效的售后政策与人工审核结果。
+## 明确导入文件清单
+
+当前演示基线只导入 **`商品FAQ.md`**。其中的保修、安装收费、换码及运费安排也属于示例，实际执行须核对商家有效 `policies` 与员工审核结果。
+
+以下现有文件不在该基线清单内：
+
+| 文件 | 内容与使用限制 |
+| --- | --- |
+| `README.md` | 维护说明，不作为用户问答知识 |
+| `退货政策.md` | 无理由退货、描述不符处理与运费审核建议 |
+| `售后手册.md` | 受理、运费赔付、时限与升级阈值示例 |
+| `product-faq.md` | 宠物商品购物 FAQ，含 10 元基础运费示例 |
+| `product-specs.md` | MH 系列型号规格，保留评估引用的章节名称 |
+| `returns-policy.md` | 另一份退货退款示例，需单独审核其适用范围 |
+| `after-sales-manual.md` | 设备售后示例，时限与中文命名手册存在差异 |
+| `billing-shipping.md` | 开票配送示例，含 6 元基础运费与 12 元偏远附加费 |
+| `member-benefits.md` | 等级、折扣、积分与运费权益示例 |
+
+费用和售后时限存在差异，按已确认清单导入。业务需逐项确认基础运费 6 元与 10 元、猫窝外套手洗与机洗说明，以及不同售后时限和运费责任。用于冲突识别评估时，单独记录语料清单和评估用途。
+
+在 `backend/` 中按精确文件名导入：
+
+```powershell
+python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
+```
+
+CLI 提供 `--directory` 和 `--pattern`，没有 `--file`。员工单文档入口也选择 `商品FAQ.md`。控制台的 `import-markdown-all` 和 CLI 缺省的 `**/*.md` 会扩大导入范围，包含本 README，当前基线使用上面的精确模式。FAQ 表导入是独立可选阶段，`import-faq` 读取 active 行，执行前先只读审阅待导入范围。
+
+## 从文件到检索证据
+
+1. `app/config/rag.py::knowledge_directory` 解析知识目录；`RAG_KNOWLEDGE_DIR` 的相对路径以 `backend/` 为基准。
+2. `app/services/rag/indexing.py::discover_markdown_files` 按 glob 查找并排序文件；`index_markdown_directory` 保留相对路径作为来源。
+3. `index_markdown_file` 按 UTF-8 读取，调用 `knowledge.py::parse_markdown_document`、`build_document_chunks`，将知识块写入 MySQL，并建立相邻块指针。此阶段不调用向量服务。
+4. 单独执行向量化后，符合条件的块才进入 Milvus；需人工处理的块不会自动完成向量化。
+
+标题应使用 `#`、`##`、`###` 层级。章节路径成为 `section_path`，上级标题形成 `category`；`build_document_chunks` 最终将块所属章节标题写入 `questions`。标准 Markdown 表格可按行拆分，每块复制表头。
+
+`backend/evals/customer_rag_v1.jsonl` 与 `customer_workflow_v2.jsonl` 使用 `source_path` 和 `section` 引用本目录资料。修改正文时保留型号、章节名称和不同来源的事实差异；评估报告中的内容哈希和成绩对应各自记录的语料版本。
+
+## 配置与排查
+
+演示基线使用 bge-small-zh-v1.5、512 维、`max_seq_tokens=512`，集合为 `knowledge_demo_bge_small_512`。BGE-M3、1024 维示例属于另一套配置。新集合须配独立的新演示库；只改集合名不会将旧 MySQL 中的 `vectorized` 状态自动重置。
+
+- 命中维护说明或清单外政策：检查实际导入清单、`--pattern` 与已入库来源；磁盘修改后还需按明确清单更新知识块。
+- 章节不符或型号混用：核对 `source_path`、`section_path` 和原文；保留评估引用的完整标题。
+- 文件已导入但检索不到：区分 MySQL 导入、待人工处理状态和 Milvus 向量化阶段，再核对集合与模型配置。
+- 命中互相矛盾的费用或政策：记录来源及差异，交业务确认适用版本。
+
+Markdown 导入更新知识块，业务 `policies` 单独维护。退款对话依次核对本人订单、有效商家政策和用户确认，再提交申请；员工审核与支付到账分别查询。
 
 ## 外部平台做法参考（不在本目录）
 
-京东、淘宝、天猫等外部平台关于「货不对板 / 商品与描述不符」的官方条款摘录、查阅日期和仍需业务决策的事项，统一存放在**索引目录之外**的 `docs/售后政策外部参考.md`。
-
-默认目录导入按 `**/*.md` 匹配（`app/services/rag/indexing.py::discover_markdown_files`），连本 README 也会入库；这就是基线必须指定精确清单而非执行默认全量命令的原因。不要把外部平台参考写进本目录：它们只描述其他平台做法，既不适用于喵购，也不构成退款授权。喵购要采纳原型建议，须先完成 `docs/售后政策外部参考.md` 列出的业务决策；确认之前只能受理并转人工审核。
+京东、淘宝、天猫的来源 URL、历史查阅日期和业务待决事项保存在 [售后政策外部参考](../../docs/售后政策外部参考.md)。该文档留在索引目录之外，供业务制定喵购自身政策时查阅。

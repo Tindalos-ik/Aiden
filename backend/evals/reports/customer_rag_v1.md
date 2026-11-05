@@ -1,12 +1,16 @@
-# 客服知识库四策略评估（v1）
+# 客服知识库四策略评估：v1 历史报告
 
-本报告使用 15 道人工标注题：12 道可回答、3 道库外题。难度为 easy 4 道、medium 6 道、hard 5 道；可回答题的 ground truth 标注到来源文件和章节。逐题召回、答案、评审原因见 [原始报告](customer_rag_v1.json)。
+## 数据来源与运行范围
 
-运行环境：Milvus 2.5.0、`knowledge_bm25` 集合中的 84 条有效 chunk；dense 模型为 512 维 `bge-small-zh-v1.5`，重排模型为本地 CPU 上的 `bge-reranker-v2-m3`，Faithfulness 评审模型为 `deepseek-flash`。这里没有测试 1024 维 BGE-M3 dense 模型。四策略共运行 60 次检索与答案评审。
+数值来自 [customer_rag_v1.json](customer_rag_v1.json)，逐题召回、原始答案和 Faithfulness 评审原因均保留在该文件。原题集共 15 题：12 道可回答、3 道库外题；easy 4、medium 6、hard 5。可回答题的 ground truth 定位到文件和章节，四策略共 60 次检索与答案评审。
 
-## 总体对比
+原文记录的运行环境为 Milvus 2.5.0、knowledge_bm25 集合、84 条有效 chunk；dense 使用 bge-small-zh-v1.5 / 512 维，CPU 本地 bge-reranker-v2-m3 精排，deepseek-flash 评审 Faithfulness。本次实验未使用 1024 维 BGE-M3 dense。
 
-Recall 与 MRR 只统计 12 道可回答题；Recall@K 是目标章节在前 K 条中的平均覆盖率，多证据题按两个目标章节分别计数。Faithfulness 统计全部 15 道题。库外拒答率只统计 3 道库外题。
+旧 JSON 顶层直接记录 dataset 路径、collection 和 faithfulness_judge，没有新版 metadata、dataset hash 和完整模型/语料快照。上面的服务版本、块数和 dense 配置沿用原 Markdown 运行记录；阅读时按历史环境解释。
+
+## 总体指标
+
+Recall/MRR 的分母为 12 道可回答题。Recall@K 计算前 K 条结果对目标章节的平均覆盖率，多证据题按两个目标章节分别计数；MRR 使用首个目标章节的倒数排名。Faithfulness 统计全部 15 题，库外拒答率统计 3 道库外题。
 
 | 策略 | Recall@1 | Recall@5 | Recall@10 | MRR | Faithfulness | 库外拒答率 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -15,9 +19,9 @@ Recall 与 MRR 只统计 12 道可回答题；Recall@K 是目标章节在前 K �
 | 混合 RRF | 0.7500 | 1.0000 | 1.0000 | 0.9028 | 1.0000 | 1.0000 |
 | 混合 + Rerank | 0.8333 | 1.0000 | 1.0000 | 0.9583 | 1.0000 | 1.0000 |
 
-## 按问题类型分桶
+## 按问题类型
 
-各单元格为 `Recall@1 / MRR`；无答案题没有检索 ground truth，报告其拒答率。
+单元格为 Recall@1 / MRR，库外题列拒答率。
 
 | 类型（题数） | 纯向量 | 纯 BM25 | 混合 RRF | 混合 + Rerank |
 | --- | ---: | ---: | ---: | ---: |
@@ -27,20 +31,21 @@ Recall 与 MRR 只统计 12 道可回答题；Recall@K 是目标章节在前 K �
 | 多证据（2） | 0.5000 / 1.0000 | 0.2500 / 0.6667 | 0.5000 / 1.0000 | 0.5000 / 1.0000 |
 | 库外拒答率（3） | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
 
-按难度的完整指标也在原始 JSON 的 `strategies.*.by_difficulty` 中。具体型号题中，BM25 四题的目标章节均排第 1，验证了型号字符串检索；重排后也均排第 1。
+按难度的完整指标位于 JSON `strategies.*.by_difficulty`。具体型号的四题，BM25 和混合精排均把目标章节排到第一；政策边界桶中，混合 RRF 的指标高于混合精排。
 
-## 解读与限制
+## 如何解释这些结果
 
-- 混合加重排的总体 Recall@1 和 MRR 最高；政策边界桶中，单纯混合优于重排。样本量小，不能把这些差异外推为线上胜率。
-- Faithfulness 的 1.0000 表示模型评审认为答案中的事实有本次召回证据支持，不代表答案完整或业务事实正确。库外题的纯拒答也可得 1 分。
-- 语料有跨来源冲突：`product-faq.md` 写未满 99 元运费为 10 元，`billing-shipping.md` 写为 6 元；本次 Faithfulness 不检测这种冲突。`退货政策.md` 也含退款时效参考范围，而生成提示禁止承诺具体到账时间，评审需结合逐题答案人工复核。
-- 原始生成答案和 Faithfulness 评审保留在 JSON 中。三道政策题曾误标为未入库的 `returns-policy.md`；修正为实际已入库的 `退货政策.md` 后，只用保存的召回列表重算检索指标，没有重跑生成模型。重算命令见下文。
+混合精排在该样本总体 Recall@1 和 MRR 最高，型号关键词也显示出 BM25 的价值。结论范围限于这次题集、语料和模型；15 题样本适合观察具体错误，无法推算线上业务胜率。
 
-## 历史运行记录（当前勿执行）
+Faithfulness=1.0000 表示评审模型认为答案事实获得当次召回证据支持，纯拒答也可得 1 分。该指标未同时衡量完整性或来源政策授权。语料中 product-faq.md 的未满 99 元运费为 10 元，billing-shipping.md 为 6 元，本次 Faithfulness 未检测该冲突。退货政策.md 含退款时效参考范围，生成提示限制具体到账承诺，应结合逐题答案阅读。
 
-以下记录对应本报告当时的 15 题 `customer_rag_v1` 题集、历史 runner 与 `customer_rag_v1.json`；仅匹配那套旧代码和题集版本时才可复现。当前 `customer_rag_v1.jsonl` 已更新为 `customer_rag_v2` 题目，新 runner 会拒绝用不同题集 hash 对旧报告重算，因此**不要在当前 checkout 执行下面命令，也不要把旧 JSON 作为新基线覆写**。新版离线/在线运行、校准与人工抽查请看[客服 RAG 评估说明](../../../docs/评估说明.md)。
+三道政策题曾以 returns-policy.md 作为 gold；历史处理将其修正到实际入库的退货政策.md，然后只用保存召回重算检索指标，生成答案及其评审结果保持原样。当前表格沿用该次重算后的值，原始 JSON 未在本次文档改写中修改。
 
-当时使用的原运行参数（留作历史记录）：
+## 历史命令
+
+下面保留旧环境的参数来源，**当前 checkout 不执行这些命令**。现在同名 customer_rag_v1.jsonl 已是 customer_rag_v2 扩展题集，runner 也改用 schema v2 与题集 hash 校验。新实验请使用 [评估说明](../../../docs/评估说明.md) 的 offline/online 入口，并写新报告。
+
+旧运行从 backend 目录执行，参数为：
 
 ```powershell
 $env:MILVUS_URI = 'http://127.0.0.1:19531'
@@ -49,8 +54,10 @@ $env:HF_HOME = 'D:\hf-cache'
 .\.venv\Scripts\python.exe -m evals.run_customer_rag --collection knowledge_bm25 --report evals/reports/customer_rag_v1.json
 ```
 
-当时从已保存报告重算检索指标的参数（当前 runner 会因题集版本/hash 不匹配而拒绝，不要执行）：
+旧环境从已保存报告重算检索指标的参数为：
 
 ```powershell
 .\.venv\Scripts\python.exe -m evals.run_customer_rag --recompute-from evals/reports/customer_rag_v1.json --report evals/reports/customer_rag_v1.json
 ```
+
+现有 [`recompute_report()`](../run_customer_rag.py) 要求 schema_version=2、题集 hash 相同、题目/策略集合完整，因此会拒绝把此历史报告重算为当前新基线。当前检索源码导航见 [RAG](../../../docs/RAG.md)、[Milvus](../../../docs/Milvus.md)；新版报告的 MySQL/Milvus 双 manifest、来源交集和指标契约见 [评估说明](../../../docs/评估说明.md)。

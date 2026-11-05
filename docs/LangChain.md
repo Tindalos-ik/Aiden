@@ -1,146 +1,154 @@
-# LangChain：从消息与模型接口到 Aiden 的受控工具链
+# LangChain：消息、模型接口与工具调用
 
-阅读入口：[技术学习路线](技术学习路线.md) → 本文 → [LangGraph](LangGraph.md) → [Agent 实现详解](Agent实现详解.md)。HTTP 与流式协议见 [FastAPI](FastAPI.md)，证据检索见 [RAG](RAG.md)。
+阅读顺序：[技术学习路线](技术学习路线.md) → 本文 → [LangGraph](LangGraph.md) → [Agent 实现详解](Agent实现详解.md)。HTTP 和流式传输见 [FastAPI](FastAPI.md)，知识处理见 [RAG](RAG.md)。文中的独立示例用于理解接口，项目调用以对应源码为准。
 
-## 1. 它解决什么问题
+## 1. LangChain 在调用链中的位置
 
-LLM 服务接受消息，返回消息；数据库查询接受业务参数，返回事实。LangChain 提供模型接口、消息类型、可调用组件和工具描述，把这些不同接口接起来。它不自动赋予模型业务权限，也不保证答案真实。
+LLM 接受消息并返回消息，数据库工具接受业务参数并返回事实。LangChain 提供统一的模型接口、消息类型、Runnable 和工具描述，让这些组件能够组合。Aiden 用它调用模型、表达工具调用与结果，并通过 LangGraph 编排业务流程。
 
-Aiden 的依赖声明为 `langchain>=1.0,<2.0`、`langchain-openai>=0.2.10,<2.0`，见 [requirements.txt](../backend/requirements.txt)。代码也直接使用 `langchain_core` 的接口；声明范围不等于当前安装版本。以下先讲机制，再标出项目实际使用的部分。
+[requirements.txt](../backend/requirements.txt) 声明 `langchain>=1.0,<2.0`、`langchain-openai>=0.2.10,<2.0`；代码也直接导入 `langchain_core` 接口。声明范围用于依赖解析，实际安装版本由本地环境决定。
 
-## 2. Messages：不要把所有内容拼成一段字符串
+## 2. Messages：保留角色与调用关系
 
-| 消息类型 | 含义 | 本项目用途 |
+| 类型 | 内容 | Aiden 用法 |
 | --- | --- | --- |
-| `SystemMessage` | 行为约束、当前任务指令 | 客服约束或结构化识别指令 |
-| `HumanMessage` | 用户输入 | 当前原话、有限历史、单项问题 |
-| `AIMessage` | 助手输出，也可承载工具调用 | 模型回答或服务端合成的调用记录 |
-| `ToolMessage` | 某次工具调用的结果 | 本轮查询事实、召回证据 |
+| `SystemMessage` | 行为约束、当前阶段指令 | 客服约束、识别 schema、证据评估要求 |
+| `HumanMessage` | 用户输入 | 当前原话、有限历史、单项问题与证据输入 |
+| `AIMessage` | 助手正文或工具调用 | 模型回答、服务端合成调用 |
+| `ToolMessage` | 一次工具执行的结果 | 订单事实、知识结果、提交状态 |
 
-一个**只演示消息结构、不调用模型或数据库**的小例子：
+单独的字符串容易丢失“谁说的、属于哪个调用”。消息类型保留这些结构。工具结果通过 `tool_call_id` 关联调用；这个 ID 用于匹配消息，身份另外从认证状态传递。
+
+下面仅构造内存消息：
 
 ```python
+"""展示工具调用消息与结果消息的配对。"""
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 messages = [HumanMessage(content="查询订单")]
 call = {"name": "lookup_demo", "args": {}, "id": "demo-1", "type": "tool_call"}
 messages.append(AIMessage(content="", tool_calls=[call]))
-messages.append(ToolMessage(content='{"status":"ok"}', tool_call_id="demo-1", name="lookup_demo"))
+messages.append(ToolMessage(
+    content='{"status":"ok"}', name="lookup_demo", tool_call_id="demo-1",
+))
 ```
 
-`tool_call_id` 把结果关联到调用；它不是用户身份。这个示例中的结果是教学常量，不是服务验收。消息结构能表达调用关系，但不能证明工具确实运行，也不能证明输出内容可靠。
+Aiden 的调用记录由 [nodes/tools.py](../backend/app/agent/nodes/tools.py) 的 `make_dispatch_tool_call()` 在服务端创建，工具节点执行后补上结果消息。阅读 `AIMessage` 时要结合创建位置区分模型输出与服务端构造。
 
-项目的 [nodes/tools.py](../backend/app/agent/nodes/tools.py) 中 `make_dispatch_tool_call()` 在服务端构造 `AIMessage.tool_calls`，之后交给 `ToolNode` 执行。不要看到 `AIMessage` 就误认为调用是模型自主提出的。
+## 3. Runnable：组件的调用方式
 
-## 3. Runnable：统一调用方式，不等于自动工作流
+Runnable 是接受输入并产生输出的组件，模型客户端是其中一种。常用接口：
 
-Runnable 可以理解为“接受输入并产生输出的组件”。常见接口：
+| 方法 | 作用 | 何时得到结果 |
+| --- | --- | --- |
+| `invoke` | 同步执行 | 完整输出完成后 |
+| `ainvoke` | 异步执行 | await 等到完整输出 |
+| `stream` / `astream` | 同步/异步消费片段 | 执行过程中逐片段得到 |
+| `bind` | 绑定调用参数，返回新组件 | 此时尚未发请求 |
+| `with_config` | 绑定 callbacks、metadata 等执行配置 | 随后调用时生效 |
 
-- `invoke`：同步取得完整结果。
-- `ainvoke`：异步取得完整结果。
-- `stream` / `astream`：逐片段取得结果。
-- `bind`：返回绑定调用参数的组件；不是立即发请求。
-- `with_config`：绑定 callbacks、metadata 等执行配置；不是修改业务权限。
+`ainvoke` 适合后续步骤需要完整 JSON 的识别阶段；`astream` 适合生成过程中展示文本。异步描述等待方式，流式描述结果交付方式。同步数据库库的调用也不会因为放进 async 函数就自动成为异步 I/O。
 
-`ainvoke` 的异步指等待过程不阻塞当前协程；它仍然要等到一个完整输出才能继续。`astream` 则允许在结束前消费片段。流式与非流式不是两个不同业务答案来源，而是输出交付方式不同。
+Aiden 的 [models.py](../backend/app/agent/models.py) `create_models()` 创建两套客户端：
 
-Aiden 在 [models.py](../backend/app/agent/models.py) 的 `create_models()` 创建两个客户端：
+- **答复模型：** `ChatOpenAI`，温度 0.2，`streaming=True`，`max_tokens=800`。
+- **JSON 模型：** 同一配置创建另一客户端，关闭 streaming 和 stream_usage，再绑定 `response_format={"type":"json_object"}`。
 
-1. 答复模型 `ChatOpenAI`：`streaming=True`，温度 0.2、`max_tokens=800`。
-2. 识别模型：另一个 `ChatOpenAI`，`streaming=False`，再 `.bind(response_format={"type": "json_object"})`。
+请求发生在节点的 `ainvoke()` 或 `astream()`。模型名、密钥、兼容地址来自 [settings.py](../backend/app/config/settings.py)。`OPENAI_BASE_URL` 配置兼容服务；思考模式和 usage 参数按服务支持情况设置。源码注释说明：某些思考服务要求工具历史携带 `reasoning_content`，项目合成调用没有该字段，可用 `OPENAI_THINKING_MODE=disabled` 处理这种兼容情形。模型凭据只在本地配置，示例使用占位值。
 
-创建客户端本身不发模型请求。请求发生在节点的 `ainvoke` 或 `astream`。`OPENAI_BASE_URL` 可用于兼容接口，但兼容服务对参数、思考字段和 usage 的支持需要实际核对，不是“能填地址就完全兼容”。项目还按配置控制 `stream_usage`、思考模式参数；不在文档写入实际密钥。
+## 4. JSON 模式与 Pydantic 分别做什么
 
-## 4. JSON 接口与结构校验是两层
+JSON mode 引导服务返回 JSON 对象；Pydantic 检查字段、类型、长度、枚举和值域。业务路由再核对来源和权限。项目调用顺序是：
 
-“请输出 JSON”只约束输出形状，不保证字段符合业务枚举、范围或来源要求。Aiden 的链路是：
-
-```text
-Pydantic schema → 识别提示词中的 JSON Schema
-→ json_model.ainvoke → 响应正文
-→ SupportRequests.model_validate_json → 服务端路由复核
+```mermaid
+graph LR
+    Schema["Pydantic JSON Schema"] --> Prompt["阶段指令和当前消息"]
+    Prompt --> Model["json_model.ainvoke"]
+    Model --> Parse["SupportRequests.model_validate_json"]
+    Parse --> Route["服务端语义路由和授权"]
 ```
 
-源码：[intent.py](../backend/app/agent/intent.py) 的 `SupportRequest` / `SupportRequests`、[nodes/intent.py](../backend/app/agent/nodes/intent.py) 的 `_structured_messages()` / `make_recognize_intent()`。
+[节点实现](../backend/app/agent/nodes/intent.py) 的 `_structured_messages()` 移除历史 SystemMessage，加入本阶段指令和 schema；`make_recognize_intent()` 使用 [intent.py](../backend/app/agent/intent.py) 的 `SupportRequests`。
 
-项目实际使用 JSON 模式加 Pydantic 校验，**没有使用 `with_structured_output()` 作为当前识别入口**。最多四个诉求；格式异常会再尝试一次；目标不明确或存在订单/退款上下文时才带近期历史再识别。多诉求还检查 `original_question_quote` 确实来自本轮原话。
+识别先仅看本轮原话，格式异常再试一次。历史超过两条消息且存在退款上下文、上轮规范订单列表，或某项为 other/需澄清时，带历史再识别。多项必须附属于本轮的 `original_question_quote`；最多四项，超出要求分批。当前入口使用 JSON mode 加显式校验，`with_structured_output()` 可留作框架扩展学习。
 
-教学例子（仅本地校验）：
+以下例子只在本地解析 JSON，字段沿用项目实际拼写 `cofidence`：
 
 ```python
+"""演示固定枚举和浮点范围的本地结构校验。"""
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
-class Intent(BaseModel):
+class IntentDemo(BaseModel):
+    """只保留演示所需的类别与分数。"""
     model_config = ConfigDict(extra="forbid")
     intent: Literal["order", "other"]
-    confidence: float = Field(ge=0, le=1)
+    cofidence: float = Field(ge=0, le=1, strict=True)
 
-parsed = Intent.model_validate_json('{"intent":"order","confidence":0.8}')
+parsed = IntentDemo.model_validate_json('{"intent":"order","cofidence":0.8}')
 ```
 
-这个例子只证明 JSON 能通过 schema，不证明订单存在或用户有权读取。项目保留实际契约拼写 `cofidence`，不能把教学字段拼写套到真实请求上。
+完整契约还包含目标、订单引用、申请/工单编号、动作原话、退款原因、申请类型、确认态度和澄清字段，详见 [语义识别与意图路由前置层](语义识别与意图路由前置层.md)。
 
-## 5. 工具：描述、执行和授权要分开
+## 5. Tool：从函数签名到执行能力
 
-`@tool` 根据函数名称、签名、类型标注和说明构造工具对象；它不是远程服务，也不自动调用函数。Aiden 在 [registry.py](../backend/app/services/tools/registry.py) 的 `SUPPORT_TOOLS` 静态登记八个工具：订单、物流、知识、售后、退款政策、退款登记、工单登记、工单查询。
-
-最小教学例子只做内存计算：
+`@tool` 根据函数名、类型标注和说明生成工具对象。下面示例只计算两个整数：
 
 ```python
+"""演示 LangChain 工具封装和本地调用。"""
 from langchain_core.tools import tool
 
 @tool
 def add_demo(left: int, right: int) -> int:
-    """仅演示工具参数和返回值，不访问业务数据。"""
+    """返回 left 与 right 两个整数参数之和。"""
     return left + right
 
 result = add_demo.invoke({"left": 2, "right": 3})
 ```
 
-项目采用三层分工：
+业务工具增加了数据库归属和事务要求。项目在 [registry.py](../backend/app/services/tools/registry.py) 静态登记 `query_order`、`query_logistics`、`search_faq`、`query_after_sale`、`query_refund_policy`、`submit_after_sale`、`create_ticket`、`query_ticket`。
 
-1. 模型识别受限意图与目标，不接收业务工具定义，不返回用户身份。
-2. `route_intent()` 根据置信度、原话与已核验事实设置白名单；`make_dispatch_tool_call()` 决定工具名和参数。
-3. 单工具 `ToolNode` 执行，`InjectedState` 注入路由提供的 `user_id` 等可信字段；仓储再在 SQL 中限制数据归属。
+实际执行由三层组成：
 
-见 [nodes/intent.py](../backend/app/agent/nodes/intent.py)、[nodes/tools.py](../backend/app/agent/nodes/tools.py)、[customer.py](../backend/app/services/tools/customer.py) 的 `query_order()` / `query_logistics()`。工具注册、意图授权、SQL 隔离各自不能替代另外两层。退款登记还依赖跨轮确认和现行商家政策，详见 [售后与工单](售后与工单.md)。
+1. `route_intent()` 根据固定意图/目标、原话及业务事实设置本项白名单。
+2. `make_dispatch_tool_call()` 要求唯一合法工具，并从已核验 State 构造业务参数。
+3. `ToolNode` 执行，`InjectedState` 注入用户身份等可信字段，仓储按本人归属查询或复核写入。
 
-**这里不是模型自主决定下一步工具的 ReAct。** 调用记录是服务端合成的，图的业务循环由服务端条件边控制；最终生成节点不承担工具选择职责。
+例如 [customer.py](../backend/app/services/tools/customer.py) 的 `query_order()` 从图中注入 `user_id`，在短 Session 内查询本人订单并序列化；模型只理解业务问题。单商品退款还要求现行商家政策、跨轮固定确认与提交事务复核，见 [tools](tools.md)。
 
-## 6. 模型流不等于浏览器 SSE
+Aiden 当前采用服务端固定流程，不使用自主 ReAct 选工具或动态 MCP。框架工具描述、工具执行器、业务权限可分别阅读，便于理解哪一层做了什么。
 
-[answer.py](../backend/app/agent/nodes/answer.py) 的 `make_generate()` 内部：
+## 6. 模型片段如何到达浏览器
 
-```text
-model.astream → 提取可展示正文块
-→ support_answer_delta 自定义事件
-→ FastAPI 只转发 generate 节点内该事件为 delta
-→ 引用核验 → save_answer 提交 → final → done
-```
+[answer.py](../backend/app/agent/nodes/answer.py) 的 `make_generate()` 按冻结的单项结果生成：
 
-正文提取由 `_display_text()` 完成，推理块、工具调用块等不作为答复显示。`delta` 是尚未完成引用核验的草稿，核验失败时保存的最终回答可能是拒答。`final` 带权威 `text` 和 `citations`，前端必须替换草稿，不能仅追加。已经展示过的草稿并不会因替换而变成“从未暴露”。
+1. `model.astream()` 逐片段返回消息。
+2. `_display_text()` 提取字符串或 `text/output_text` 正文块，过滤其他块类型。
+3. 节点通过 `adispatch_custom_event()` 发布 `support_answer_delta`。
+4. FastAPI 只转发来自 generate 节点的该自定义事件为 SSE delta。
+5. 节点完成引用校验，保存最终正文后，路由发送 final 与 done。
 
-识别和证据自评的模型请求不会直接逐字转发给浏览器。浏览器协议还包含进度、重放、失败和取消边界，见 [FastAPI](FastAPI.md) 与 [Agent 实现详解](Agent实现详解.md)。
+识别和证据评估也会调用模型，但其内容不直接逐字转发。`delta` 是未核验草稿；最终正文可能因缺失/越界引用替换为拒答。`final` 携 `text`、`citations`，前端用它替换草稿。引用编号检查验证来源集合，逐事实语义仍由证据评估与生成质量决定。
 
-## 7. 按一次请求读源码
+取消 HTTP 请求会影响流消费和图收尾；已提交业务写入不随之回滚，供应商停止生成/计费由其接口行为决定。完整事件与数据库终态见 [FastAPI](FastAPI.md)。
 
-| 问题 | 文件与符号 |
-| --- | --- |
-| 模型如何装配 | [models.py](../backend/app/agent/models.py)：`create_models`、`model_configuration_error` |
-| 识别输入和校验 | [nodes/intent.py](../backend/app/agent/nodes/intent.py)：`_structured_messages`、`make_recognize_intent`、`route_intent` |
-| 工具从哪里来 | [registry.py](../backend/app/services/tools/registry.py)：`SUPPORT_TOOLS` |
-| 谁构造调用 | [nodes/tools.py](../backend/app/agent/nodes/tools.py)：`make_dispatch_tool_call`、`after_tools` |
-| 如何逐片段生成与核验引用 | [nodes/answer.py](../backend/app/agent/nodes/answer.py)：`make_generate` |
-| 图如何执行 | [graph.py](../backend/app/agent/graph.py)：`build_support_graph` |
-| 如何保存再发布权威答案 | [nodes/context.py](../backend/app/agent/nodes/context.py)：`make_save_answer`；[conversations.py](../backend/app/api/routes/conversations.py)：`stream_message` |
+## 7. 把一次项目调用串起来
 
-## 8. 排查与进阶
+| 步骤 | 源码 | 观察结果 |
+| --- | --- | --- |
+| 接收用户消息 | [conversations.py](../backend/app/api/routes/conversations.py)：`stream_message` | 可信身份、消息对、start |
+| 加载有限历史 | [context.py](../backend/app/agent/nodes/context.py)：`make_load_context` | LangChain 消息、退款上下文 |
+| 结构化识别 | [nodes/intent.py](../backend/app/agent/nodes/intent.py)：`make_recognize_intent` | 有序 requests |
+| 授权和合成调用 | 同文件 `route_intent` → [nodes/tools.py](../backend/app/agent/nodes/tools.py) | 唯一工具调用 |
+| 执行与冻结 | [graph.py](../backend/app/agent/graph.py)、[request.py](../backend/app/agent/nodes/request.py) | ToolMessage、request_results |
+| 生成与保存 | [answer.py](../backend/app/agent/nodes/answer.py) → [context.py](../backend/app/agent/nodes/context.py) | 草稿、最终正文、引用与 final |
 
-- 客户端能创建但请求失败：先区分缺配置、认证、模型名与兼容接口参数问题，不把固定错误文案当模型答复。
-- JSON 合法却没有工具执行：看 Pydantic 字段校验、原话来源和服务端授权；不要以提高模型置信度绕过权限。
-- 知识工具报错：查 embedding、Milvus、rerank 的失败阶段；当前实现不静默转 MySQL `LIKE`。
-- 流有草稿但最终拒答：检查引用编号是否属于本轮证据；编号子集校验也不等于逐事实语义证明。
-- callbacks/metadata 可用于观测执行，不能把依赖调用记录当真实服务验收。
+## 8. 阅读错误时分清层级
 
-进一步学习 Runnable 组合、结构化输出和自主工具 Agent 时，要把“框架支持”与“本项目采用”分开。官方入口：[LangChain 文档](https://docs.langchain.com/oss/python/langchain/overview)、[消息](https://docs.langchain.com/oss/python/langchain/messages)、[工具](https://docs.langchain.com/oss/python/langchain/tools)。
+- **模型客户端构造正常，请求失败：** 查必需配置、模型名、兼容服务参数、网络与认证。
+- **JSON 合法，未执行工具：** 查 Pydantic 约束、`cofidence`、目标组合、原话与确认阶段。
+- **知识工具失败：** 查 embedding、Milvus、rerank；项目对检索故障返回错误，未静默转 MySQL LIKE。
+- **受控错误与异常：** 工具返回 error payload 可收尾当前项；单工具节点设置 `handle_tool_errors=False`，未捕获异常继续向路由传播。
+- **回调记录：** `with_config` 的 callbacks/metadata 用于执行观测；模型调用信息和业务结果可分别查看。
+
+继续学习 Runnable 组合和框架自主 Agent 时，可对照项目固定编排阅读：[LangChain 概览](https://docs.langchain.com/oss/python/langchain/overview)、[消息](https://docs.langchain.com/oss/python/langchain/messages)、[工具](https://docs.langchain.com/oss/python/langchain/tools)。
