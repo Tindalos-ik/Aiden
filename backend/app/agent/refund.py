@@ -1,14 +1,13 @@
 """管理退款核单、原因与政策核验、跨轮确认，并为退换货提供受控页面入口。"""
 
-import json
 import re
 from typing import Any
 from urllib.parse import urlencode
 
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 
 from app.agent.intent import IntentClassification, SemanticExtraction, SupportRequest
-from app.agent.messages import _content_as_text, _latest_user_text, _valid_identifier
+from app.agent.messages import _latest_user_text, _valid_identifier, tool_payload
 from app.agent.order_routing import _semantic_route
 from app.agent.order_selection import _order_items_summary
 from app.agent.prompt import _REFUND_REASON_PROMPT
@@ -27,20 +26,17 @@ def _verified_refund_reason(request: SupportRequest, messages: list[BaseMessage]
         return ""
     return " ".join(quote.replace("；", "，").split())[:160]
 
-def _refund_order_result(state: SupportState) -> dict[str, Any]:
+def _refund_order_result(state: SupportState, message: ToolMessage) -> dict[str, Any]:
     """核验本轮本人订单，按申请类型、商品数量和原因决定追问或查政策。
 
     参数：
-        state：含最新订单工具结果、退款目标、申请类型及原因的图状态。
+        state：含退款目标、申请类型及原因的图状态。
+        message：本项刚返回的本人订单查询结果。
 
     返回状态增量；退换货或非单商品订单转页面，单商品退款原因齐备后才查商家政策。
     """
-    latest = state.get("messages", [])[-1]
-    try:
-        payload = json.loads(_content_as_text(latest.content))
-    except (TypeError, ValueError):
-        payload = {}
-    if not isinstance(payload, dict) or payload.get("status") != "ok":
+    payload = tool_payload(message)
+    if payload.get("status") != "ok":
         return {"allowed_tools": [], "refund_phase": "", "direct_reply": "暂时无法核对这笔订单，请稍后重试。"}
     semantic = state.get("semantic_result", {})
     entities = semantic.get("entities", {}) if isinstance(semantic, dict) else {}
@@ -149,24 +145,19 @@ def _current_request_question(state: SupportState) -> str:
             return question.strip()
     return _latest_user_text(state.get("messages", []))
 
-def _refund_policy_result(state: SupportState) -> dict[str, Any]:
+def _refund_policy_result(state: SupportState, message: ToolMessage) -> dict[str, Any]:
     """核验政策覆盖原因后进入确认阶段，否则给出受控入口并记录知识不足。
 
     参数：
-        state：含最新政策工具结果、已核验订单事实与退款原因的图状态。
+        state：含已核验订单事实与退款原因的图状态。
+        message：本项刚返回的商家政策查询结果。
 
     返回状态增量；只有适用政策才保留政策编号与快照，供下轮确认时再次核验。
     """
-    latest = state.get("messages", [])[-1]
-    try:
-        payload = json.loads(_content_as_text(latest.content))
-    except (TypeError, ValueError):
-        payload = {}
+    payload = tool_payload(message)
     order_no = state.get("refund_order_no", "")
     reason = state.get("refund_reason", "")
-    policy = _applicable_refund_policy(
-        payload.get("policies") if isinstance(payload, dict) else None, reason,
-    )
+    policy = _applicable_refund_policy(payload.get("policies"), reason) if payload.get("status") == "ok" else None
     if policy is None:
         facts = state.get("refund_order_facts") or f"订单号 {order_no}"
         return {

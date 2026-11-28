@@ -1,12 +1,11 @@
 """解析服务端订单候选列表，复核用户选择，并生成不推测商品内容的订单摘要。"""
 
-import json
 import re
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
-from app.agent.messages import _content_as_text
+from app.agent.messages import _content_as_text, _valid_identifier, tool_payload
 from app.agent.prompt import _FALLBACK_REPLY
 from app.agent.state import SupportState
 
@@ -108,28 +107,17 @@ def _orders_matching_suffix(order_nos: list[str], suffix: str) -> list[str]:
         if order_no.casefold().endswith(normalized_suffix)
     ]
 
-def _order_lookup_result(state: SupportState) -> dict[str, Any]:
+def _order_lookup_result(state: SupportState, message: ToolMessage) -> dict[str, Any]:
     """处理本人近期订单结果，生成候选列表或开放已核验订单的下一步查询。
 
     参数：
-        state：包含最近 query_order 消息、列表模式及候选选择的图状态。
+        state：包含列表模式及候选选择的图状态。
+        message：本项刚返回的 query_order 结果。
 
     返回状态增量；失败、无匹配或未知模式均收回工具权限。
     """
-    tool_message = next(
-        (
-            message
-            for message in reversed(state.get("messages", []))
-            if isinstance(message, ToolMessage) and message.name == "query_order"
-        ),
-        None,
-    )
-    try:
-        payload = json.loads(_content_as_text(tool_message.content)) if tool_message else {}
-    except (TypeError, ValueError):
-        payload = {}
-
-    if not isinstance(payload, dict) or payload.get("status") != "ok":
+    payload = tool_payload(message)
+    if payload.get("status") != "ok":
         return {
             "allowed_tools": [],
             "order_lookup_pending": False,
@@ -141,16 +129,8 @@ def _order_lookup_result(state: SupportState) -> dict[str, Any]:
     valid_orders = []
     seen_order_nos: set[str] = set()
     for order in orders:
-        if not isinstance(order, dict) or not isinstance(order.get("order_no"), str):
-            continue
-        order_no = order["order_no"]
-        if (
-            not order_no
-            or len(order_no) > 64
-            or order_no.strip() != order_no
-            or any(ord(char) < 32 or char in "\u2028\u2029" for char in order_no)
-            or order_no in seen_order_nos
-        ):
+        order_no = order.get("order_no") if isinstance(order, dict) else None
+        if not _valid_identifier(order_no) or order_no in seen_order_nos:
             continue
         seen_order_nos.add(order_no)
         valid_orders.append(order)

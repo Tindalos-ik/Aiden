@@ -10,7 +10,7 @@ from app.agent.nodes import tools
 from app.agent.nodes.answer import make_generate
 from app.agent.nodes.context import make_load_context, make_save_answer
 from app.agent.nodes.intent import make_recognize_intent, route_intent
-from app.agent.nodes.knowledge import _faq_tool_payload, make_assess_knowledge
+from app.agent.nodes.knowledge import faq_tool_message, make_assess_knowledge
 from app.agent.nodes.request import finish_request
 from app.agent.nodes.tools import after_tools, make_dispatch_tool_call
 from app.agent.state import SupportState
@@ -66,11 +66,11 @@ def build_support_graph(*, evaluation: dict[str, Any] | None = None):
         参数：
             state：工具执行后的状态，包含后续权限及当前项的消息起点。
         """
-        if state.get("allowed_tools"):
+        if state["allowed_tools"]:
             return "dispatch_tool_call"
-        return "assess_knowledge" if _faq_tool_payload(
-            state.get("messages", []), state.get("request_tool_start", 0)
-        ) else "finish_request"
+        if faq_tool_message(state["messages"], state["request_tool_start"]) is not None:
+            return "assess_knowledge"
+        return "finish_request"
 
     def route_next_request(state: SupportState) -> str:
         """有未处理诉求时继续路由，否则生成整轮回答。

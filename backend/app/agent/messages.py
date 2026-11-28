@@ -1,8 +1,13 @@
 """转换会话消息并核对用户原文中的业务编号，供语义路由与跨轮核验复用。"""
 
+import json
+import logging
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+
+
+logger = logging.getLogger(__name__)
 
 
 def _message_for_row(role: str, content: str) -> BaseMessage | None:
@@ -31,6 +36,25 @@ def _content_as_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(part.get("text", "") for part in content if isinstance(part, dict))
     return ""
+
+
+def tool_payload(message: ToolMessage) -> dict[str, Any]:
+    """解码登记工具的 JSON 对象；格式错误统一关闭证据并记录日志。
+
+    参数：
+        message：注册工具返回或从本轮缓存恢复的 ToolMessage，约定正文为 JSON 字符串。
+    """
+    if isinstance(message.content, str):
+        try:
+            value = json.loads(message.content)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(value, dict):
+                return value
+    logger.warning("Invalid JSON payload from support tool %s", message.name)
+    return {"status": "error"}
+
 
 def _latest_user_text(messages: list[BaseMessage]) -> str:
     """倒序取得最近用户消息的去空白正文，没有用户消息时返回空串。

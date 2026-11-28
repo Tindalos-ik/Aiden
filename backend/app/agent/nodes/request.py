@@ -1,15 +1,49 @@
 """收尾单项诉求，冻结工具证据与检索快照，推进索引并清除不可跨项复用的权限。"""
 
-import json
-import math
 from typing import Any
 
 from langchain_core.messages import ToolMessage
 
-from app.agent.messages import _content_as_text, _latest_user_text
+from app.agent.messages import _latest_user_text, tool_payload
+from app.agent.nodes.knowledge import finite_rerank_score
 from app.agent.state import SupportState
 
 
+def _retrieval_snapshot(
+    payload: dict[str, Any] | None, original: str, question: str,
+) -> dict[str, Any]:
+    """冻结本项检索状态、查询和有序证据，供反馈与问题池复用。
+
+    参数：
+        payload：本项知识工具结果；没有执行检索时为 None。
+        original：核对后的用户原问片段。
+        question：实际传给知识工具的补全问题。
+    """
+    snapshot = {
+        "original_question": original,
+        "retrieval_query": None,
+        "retrieval_status": "not_searched",
+        "retrieval_snapshot": [],
+    }
+    if payload is None:
+        return snapshot
+    snapshot.update(
+        retrieval_query=question.strip()[:500],
+        retrieval_status="searched" if payload.get("status") == "ok" else "error",
+        retrieval_snapshot=[
+            {
+                "rank": rank,
+                "chunk_id": str(row.get("chunkId") or ""),
+                "content": str(row.get("answer") or ""),
+                "source": row.get("sourcePath") or row.get("sourceUrl") or "FAQ",
+                "section": str(row.get("sectionPath") or ""),
+                "score": finite_rerank_score(row.get("score")),
+            }
+            for rank, row in enumerate(payload.get("results", []), 1)
+            if isinstance(row, dict)
+        ],
+    )
+    return snapshot
 
 
 def finish_request(state: SupportState) -> dict[str, Any]:
@@ -25,51 +59,31 @@ def finish_request(state: SupportState) -> dict[str, Any]:
     requests = state.get("requests", [])
     if index >= len(requests):
         return {}
-    tool_results = []
-    for message in state.get("messages", [])[state.get("request_tool_start", 0):]:
-        if not isinstance(message, ToolMessage):
-            continue
-        try:
-            payload = json.loads(_content_as_text(message.content))
-        except (TypeError, ValueError):
-            payload = {"status": "error"}
-        tool_results.append({
-            "name": message.name,
-            "payload": payload if isinstance(payload, dict) else {"status": "error"},
-        })
+    request = requests[index]
+    messages = state["messages"]
+    question = request["completed_question"]
+    tool_results = [
+        {"name": message.name, "payload": tool_payload(message)}
+        for message in messages[state["request_tool_start"]:]
+        if isinstance(message, ToolMessage)
+    ]
     faq_payload = next((
         tool["payload"] for tool in reversed(tool_results) if tool["name"] == "search_faq"
     ), None)
-    source_text = _latest_user_text(state.get("messages", []))
-    # 多诉求仅将能逐字核验的片段当作原问题；无法核验时使用本项补全问题，
-    # 避免把某项检索证据绑定到整条用户消息中的其他诉求。
-    quote = requests[index].get("original_question_quote")
-    raw_question = (quote.strip() if isinstance(quote, str) and quote.strip()
-                    and quote.strip() in source_text else
-                    source_text if len(requests) == 1 else requests[index]["completed_question"].strip())
-    retrieval = {
-        "original_question": raw_question,
-        "retrieval_query": requests[index]["completed_question"].strip()[:500] if faq_payload is not None else None,
-        "retrieval_status": ("not_searched" if faq_payload is None else
-                             "searched" if faq_payload.get("status") == "ok" else "error"),
-        "retrieval_snapshot": [
-            {"rank": rank, "chunk_id": str(row.get("chunkId") or ""),
-             "content": str(row.get("answer") or ""),
-             "source": row.get("sourcePath") or row.get("sourceUrl") or "FAQ",
-             "section": str(row.get("sectionPath") or ""),
-             "score": row.get("score") if isinstance(row.get("score"), (int, float))
-             and not isinstance(row.get("score"), bool) and math.isfinite(row["score"]) else None}
-            for rank, row in enumerate(faq_payload.get("results", []), 1)
-            if isinstance(row, dict)
-        ] if faq_payload is not None else [],
-    }
+    source_text = _latest_user_text(messages)
+    # 多诉求只保存可逐字核对的原话片段，防止把检索证据归到其他诉求。
+    quote = (request.get("original_question_quote") or "").strip()
+    if quote and quote in source_text:
+        original = quote
+    else:
+        original = source_text if len(requests) == 1 else question.strip()
     result = {
-        "question": requests[index]["completed_question"],
-        "intent": requests[index]["intent"],
-        "goal": requests[index]["goal"],
+        "question": question,
+        "intent": request["intent"],
+        "goal": request["goal"],
         "direct_reply": state.get("direct_reply", ""),
         "tools": tool_results,
-        "retrieval": retrieval,
+        "retrieval": _retrieval_snapshot(faq_payload, original, question),
         "citations": state.get("citations", []),
         "handoff": state.get("handoff_requested", False),
         "low_confidence": state.get("request_low_confidence"),

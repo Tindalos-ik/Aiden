@@ -139,26 +139,22 @@ def after_tools(state: SupportState) -> dict[str, Any]:
     返回状态增量；仅明确的后续核验阶段可继续开放工具，其余结果收回白名单。
     """
     updates: dict[str, Any] = {}
-    latest = state.get("messages", [])[-1]
-    cache_key = state.get("pending_cache_key")
-    if (
-        isinstance(latest, ToolMessage) and cache_key and not state.get("cached_tool_hit")
-    ):
+    latest = state["messages"][-1]
+    if not isinstance(latest, ToolMessage):
+        raise RuntimeError("已派发的客服工具未返回工具消息。")
+    if not state["cached_tool_hit"]:
         updates["query_cache"] = [*state.get("query_cache", []), {
-            "key": cache_key, "name": latest.name, "content": _content_as_text(latest.content),
+            "key": state["pending_cache_key"], "name": latest.name,
+            "content": _content_as_text(latest.content),
         }]
-    if (
-        state.get("order_lookup_pending")
-        and state.get("messages")
-        and isinstance(state["messages"][-1], ToolMessage)
-        and state["messages"][-1].name == "query_order"
-    ):
-        return {**updates, **_order_lookup_result(state)}
-    if (state.get("refund_phase") == "order" and isinstance(latest, ToolMessage)
-            and latest.name == "query_order"):
-        return {**updates, **_refund_order_result(state)}
-    if (state.get("refund_phase") == "policy" and isinstance(latest, ToolMessage)
-            and latest.name == "query_refund_policy"):
-        return {**updates, **_refund_policy_result(state)}
+
+    # 列表选择优先处理；只有查到本人订单后，才允许进入后续查询或退款核验。
+    if latest.name == "query_order":
+        if state.get("order_lookup_pending"):
+            return {**updates, **_order_lookup_result(state, latest)}
+        if state.get("refund_phase") == "order":
+            return {**updates, **_refund_order_result(state, latest)}
+    if latest.name == "query_refund_policy" and state.get("refund_phase") == "policy":
+        return {**updates, **_refund_policy_result(state, latest)}
     # 查询工具一旦执行完毕就收回白名单，防止模型在同一意图下重复或扩展查询。
     return {**updates, "allowed_tools": [], "order_lookup_pending": False}
