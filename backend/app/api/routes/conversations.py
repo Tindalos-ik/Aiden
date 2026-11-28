@@ -1,7 +1,7 @@
 """提供普通用户的会话、人工留言、回答评价及智能客服 SSE 流式消息接口。"""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from typing import Any
 
@@ -195,6 +195,40 @@ def _stream_error_detail(exc: Exception) -> str:
     return "模型暂时无法回答，请检查服务日志后重试。"
 
 
+async def _public_graph_events(
+    events: AsyncGenerator[dict[str, Any], None], conversation_id: str,
+) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    """筛选图事件并结束 SSE；取得已保存答复后，尾部运行故障只记录日志。
+
+    参数：
+        events：本轮 LangGraph v2 事件流，退出时关闭。
+        conversation_id：用于关联尾部故障日志的会话主键。
+    """
+    finalized = False
+    try:
+        async with aclosing(events):
+            async for event in events:
+                if finalized:
+                    continue
+                if (progress := progress_payload(event)) is not None:
+                    yield "progress", progress
+                elif (delta := draft_delta(event)) is not None:
+                    yield "delta", {"text": delta}
+                elif (saved := saved_answer(event)) is not None:
+                    finalized = True
+                    yield "final", {"text": saved["answer"], "citations": saved.get("citations", [])}
+                    if saved.get("handoff_committed"):
+                        yield "handoff", {}
+    except Exception:
+        if not finalized:
+            raise
+        logger.exception("Graph failed after saving the answer for conversation %s", conversation_id)
+
+    if not finalized:
+        raise RuntimeError("客服图未返回已保存的回答。")
+    yield "done", {}
+
+
 async def _message_events(conversation_id: str, user_id: str, pair: MessagePair) -> AsyncIterator[str]:
     """重放已完成回答，或运行客服图并发送草稿、保存结果及唯一的结束事件。
 
@@ -217,38 +251,26 @@ async def _message_events(conversation_id: str, user_id: str, pair: MessagePair)
         if config_error := model_configuration_error():
             raise _MissingModelConfiguration(config_error)
 
-        initial_state = {"conversation_id": conversation_id, "assistant_message_id": pair.assistant_message_id,
-                         "user_id": user_id}
-        metadata = {"conversation_id": conversation_id, "assistant_message_id": pair.assistant_message_id,
-                    "aiden_source": "online"}
-        graph = build_support_graph()
-        async with aclosing(graph.astream_events(initial_state, version="v2", config={"metadata": metadata})) as events:
-            async for event in events:
-                if not pending:
-                    continue
-                if (progress := progress_payload(event)) is not None:
-                    yield sse_event("progress", progress)
-                elif (delta := draft_delta(event)) is not None:
-                    yield sse_event("delta", {"text": delta})
-                elif (saved := saved_answer(event)) is not None:
-                    # 保存节点已结束事务；从这一刻起，断线或追踪异常均不改写最终记录。
+        ids = {"conversation_id": conversation_id, "assistant_message_id": pair.assistant_message_id}
+        events = build_support_graph().astream_events(
+            {**ids, "user_id": user_id}, version="v2",
+            config={"metadata": {**ids, "aiden_source": "online"}},
+        )
+        async with aclosing(_public_graph_events(events, conversation_id)) as public_events:
+            async for name, payload in public_events:
+                if name == "final":
                     pending = False
-                    yield sse_event("final", {"text": saved["answer"], "citations": saved.get("citations", [])})
-                    if saved.get("handoff_committed"):
-                        yield sse_event("handoff", {})
-        if pending:
-            raise RuntimeError("客服图未返回已保存的回答。")
+                yield sse_event(name, payload)
     except Exception as exc:
-        # HTTP 响应已经开始，运行异常在这一处记日志并转为协议的终止事件。
         if not isinstance(exc, _MissingModelConfiguration):
             logger.exception("Agent failed for conversation %s", conversation_id)
+        # 已提交的结果仍是终态；输出编码错误继续交给 ASGI 日志，不再向客户端追加 error。
+        if not pending:
+            raise
         detail = _stream_error_detail(exc)
-        if pending:
-            pending = False
-            finish_assistant_message(pair.assistant_message_id, conversation_id, user_id, detail, "error")
+        pending = False
+        finish_assistant_message(pair.assistant_message_id, conversation_id, user_id, detail, "error")
         yield sse_event("error", {"error": detail})
-    else:
-        yield sse_event("done", {})
     finally:
         if pending:
             # 草稿不落库；数据库终态闸门保护已提交、但事件尚未到达的回答。

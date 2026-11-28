@@ -1,5 +1,6 @@
 """使用真实 LangGraph、OpenAI 异常和纯事件转换验证客服 SSE 边界。"""
 
+import asyncio
 import unittest
 from contextlib import aclosing
 
@@ -9,9 +10,9 @@ from fastapi.testclient import TestClient
 from langgraph.graph import END, START, StateGraph
 from openai import APIConnectionError, AuthenticationError, NotFoundError
 
-from app.agent.nodes.context import make_save_answer
+from app.agent.nodes.context import make_load_context, make_save_answer
 from app.agent.state import SupportState
-from app.api.routes.conversations import _message_events, _stream_error_detail, router
+from app.api.routes.conversations import _message_events, _public_graph_events, _stream_error_detail, router
 from app.api.sse import draft_delta, progress_payload, saved_answer, sse_event
 from app.persistence.mysql.chat import MessagePair
 
@@ -30,6 +31,35 @@ class SupportSseTests(unittest.IsolatedAsyncioTestCase):
         )]
         results = [output for event in events if (output := saved_answer(event)) is not None]
         self.assertEqual(results, [{"answer": "已核验正文", "handoff_committed": False}])
+
+    async def test_graph_failure_after_saved_answer_still_ends_with_done(self):
+        """真实图在保存后缺失评估参数，异常仅写日志，已发终稿仍正常结束。"""
+        builder = StateGraph(SupportState)
+        builder.add_node("save_answer", make_save_answer({}))
+        builder.add_node("load_context", make_load_context({}))
+        builder.add_edge(START, "save_answer")
+        builder.add_edge("save_answer", "load_context")
+        builder.add_edge("load_context", END)
+        events = builder.compile().astream_events({"answer": "已核验正文"}, version="v2")
+        with self.assertLogs("app.api.routes.conversations", level="ERROR") as logged:
+            public = [event async for event in _public_graph_events(events, "conversation")]
+        self.assertEqual(public, [("final", {"text": "已核验正文", "citations": []}), ("done", {})])
+        self.assertIn("KeyError: 'query'", logged.output[0])
+
+    async def test_cancel_after_final_closes_graph_and_propagates(self):
+        """终稿后的取消仍向外传播，并关闭底层真实图的事件流。"""
+        builder = StateGraph(SupportState)
+        builder.add_node("save_answer", make_save_answer({}))
+        builder.add_edge(START, "save_answer")
+        builder.add_edge("save_answer", END)
+        events = builder.compile().astream_events({"answer": "已核验正文"}, version="v2")
+        async with aclosing(_public_graph_events(events, "conversation")) as public:
+            name, _ = await anext(public)
+            self.assertEqual(name, "final")
+            with self.assertRaises(asyncio.CancelledError):
+                await public.athrow(asyncio.CancelledError())
+        with self.assertRaises(StopAsyncIteration):
+            await anext(events)
 
     async def test_replay_keeps_sse_order_and_can_close_at_start(self):
         """重放只交付既有正文，可在首个事件后关闭，无需执行模型或数据库写入。"""
