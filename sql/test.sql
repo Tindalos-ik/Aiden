@@ -1,6 +1,6 @@
--- Aiden demo data for MySQL 8.4, after Alembic upgrade head.
--- Explicitly select the target database in the client connection (for example aiden_demo).
--- This script never creates, selects, drops or clears a database; do not run against production.
+-- Aiden MySQL 8.4 演示数据；先执行 python -m scripts.init_database 创建最终表结构。
+-- 连接客户端时显式指定当前目标数据库。
+-- 本脚本不会创建、选择、删除或清空数据库；请勿用于生产环境。
 -- Writes: users, login_sessions, products, product_skus, orders, order_items, shipments,
 -- tracking_events, after_sale_requests, policies, faq, conversations, messages, tickets,
 -- low_confidence_questions. Fixed-key collisions leave existing rows unchanged; review first.

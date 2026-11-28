@@ -26,14 +26,22 @@ MessageStatus = Literal["complete", "streaming", "error", "stopped"]
 
 
 def _utc_naive(value: datetime) -> datetime:
-    """将有时区时间先归一到 UTC，再去掉时区以适配 MySQL DATETIME。"""
+    """将有时区时间归一到 UTC 后移除时区；无时区值原样返回。
+
+    参数：
+        value：需要写入 MySQL DATETIME 的时间。
+    """
     if value.tzinfo is None:
         return value
     return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _iso_utc(value: datetime | None) -> str | None:
-    """在 API 边界把 MySQL 的 UTC DATETIME 序列化为含 Z 的 ISO 8601 字符串。"""
+    """把可空时间序列化为 UTC ISO 8601 字符串，空值返回 None。
+
+    参数：
+        value：数据库 UTC 时间；无时区时按 UTC 解释。
+    """
     if value is None:
         return None
     if value.tzinfo is None:
@@ -44,12 +52,20 @@ def _iso_utc(value: datetime | None) -> str | None:
 
 
 def _actor_from_user(user: User) -> dict[str, Any]:
-    """映射为前端 Actor 字段；不把密码盐、密码哈希或内部关系返回给客户端。"""
+    """返回前端用户字段，不包含密码盐、摘要或内部关系。
+
+    参数：
+        user：已查询的用户实体。
+    """
     return {"id": user.id, "name": user.name, "role": user.role, "email": user.email}
 
 
 def _conversation_from_model(conversation: Conversation) -> dict[str, Any]:
-    """统一映射会话响应字段，并把 ORM 下划线列名转换成前端驼峰字段名。"""
+    """返回驼峰命名的会话字段及已分配客服姓名。
+
+    参数：
+        conversation：当前 Session 内可读取客服关系的会话实体。
+    """
     staff = conversation.assigned_staff
     return {
         "id": conversation.id,
@@ -65,7 +81,11 @@ def _conversation_from_model(conversation: Conversation) -> dict[str, Any]:
 
 
 def _message_from_model(message: Message) -> dict[str, Any]:
-    """将 MySQL sender_role 转成 remote.ts 使用的 role，时间也在此处统一格式化。"""
+    """转换消息角色、时间与引用字段，返回前端消息字典。
+
+    参数：
+        message：待序列化的消息实体。
+    """
     return {
         "id": message.id,
         "conversationId": message.conversation_id,
@@ -79,14 +99,25 @@ def _message_from_model(message: Message) -> dict[str, Any]:
 
 
 def _password_hash(password: str, salt: str) -> str:
-    """计算与本地演示数据库兼容的 PBKDF2-SHA256 密码摘要。"""
+    """计算兼容演示数据库的 PBKDF2-SHA256 摘要；盐格式错误时抛出 ValueError。
+
+    参数：
+        password：待校验的明文密码，仅用于本次摘要计算。
+        salt：十六进制编码的密码盐。
+    """
     return hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), bytes.fromhex(salt), 180_000
     ).hex()
 
 
 def verify_user(account: str, password: str, role: str) -> dict[str, Any] | None:
-    """按邮箱和角色取出用户凭据，关闭数据库连接后再执行 PBKDF2 校验。"""
+    """按邮箱和角色取凭据，关闭连接后校验密码；不匹配或盐无效返回 None。
+
+    参数：
+        account：登录邮箱，查询前去除两端空白并忽略大小写。
+        password：待校验的明文密码。
+        role：必须与账号记录一致的登录角色。
+    """
     with get_session_factory()() as session:
         user = session.scalar(
             select(User).where(func.lower(User.email) == account.strip().lower(), User.role == role)
@@ -107,7 +138,11 @@ def verify_user(account: str, password: str, role: str) -> dict[str, Any] | None
 
 
 def create_session(user_id: str) -> tuple[str, str]:
-    """生成一次性 Cookie 令牌，只把其 SHA-256 哈希和过期时间写入 MySQL。"""
+    """生成 Cookie 令牌，事务内清理过期记录并保存摘要，返回明文令牌及到期字符串。
+
+    参数：
+        user_id：登录会话所属用户的数据库主键。
+    """
     token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=settings.session_ttl_seconds)
@@ -124,7 +159,11 @@ def create_session(user_id: str) -> tuple[str, str]:
 
 
 def get_user_for_session(token: str | None) -> dict[str, Any] | None:
-    """校验 Cookie 哈希和过期时间，并只返回前端所需的当前用户字段。"""
+    """按令牌摘要和有效期读取用户；空令牌、失效令牌均返回 None。
+
+    参数：
+        token：Cookie 中的明文登录令牌，可为空。
+    """
     if not token:
         return None
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -139,7 +178,11 @@ def get_user_for_session(token: str | None) -> dict[str, Any] | None:
 
 
 def delete_session(token: str | None) -> None:
-    """注销时按令牌哈希删除记录，数据库中从不出现 Cookie 明文。"""
+    """在短事务内按摘要删除登录记录；不保存令牌明文，空值不操作。
+
+    参数：
+        token：需要注销的 Cookie 明文令牌。
+    """
     if not token:
         return
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -148,7 +191,11 @@ def delete_session(token: str | None) -> None:
 
 
 def list_user_conversations(user_id: str) -> list[dict[str, Any]]:
-    """按当前用户筛选会话，并预加载客服关系以填充前端契约字段。"""
+    """按用户归属读取会话，预加载客服关系，按更新时间和主键倒序返回。
+
+    参数：
+        user_id：当前用户主键，直接用于 SQL 归属过滤。
+    """
     with get_session_factory()() as session:
         conversations = session.scalars(
             select(Conversation)
@@ -160,7 +207,11 @@ def list_user_conversations(user_id: str) -> list[dict[str, Any]]:
 
 
 def create_conversation(user_id: str) -> dict[str, Any]:
-    """创建属于当前用户的 Bot 会话，并同步返回前端使用的驼峰字段。"""
+    """事务内创建 bot 状态会话，返回前端字段。
+
+    参数：
+        user_id：新会话所有者的用户主键。
+    """
     now = utc_now_naive()
     conversation = Conversation(
         id=str(uuid4()),
@@ -180,7 +231,12 @@ def create_conversation(user_id: str) -> dict[str, Any]:
 
 
 def get_owned_conversation(conversation_id: str, user_id: str) -> dict[str, Any] | None:
-    """单条会话查询同时约束会话 ID 和所有者 ID，避免越权探测。"""
+    """同时匹配会话与所有者；不存在或归属不符返回 None。
+
+    参数：
+        conversation_id：目标会话主键。
+        user_id：请求用户主键，作为归属约束。
+    """
     with get_session_factory()() as session:
         conversation = session.scalar(
             select(Conversation)
@@ -193,7 +249,12 @@ def get_owned_conversation(conversation_id: str, user_id: str) -> dict[str, Any]
 def list_owned_messages(
     conversation_id: str, user_id: str
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """在一个 Session 中先验证归属，再返回消息；不存在或不属于用户都不泄露内容。"""
+    """在同一 Session 验证归属并按时间读取消息，返回是否可访问及消息列表。
+
+    参数：
+        conversation_id：待读取消息的会话主键。
+        user_id：必须拥有该会话的用户主键。
+    """
     with get_session_factory()() as session:
         conversation_exists = session.scalar(
             select(Conversation.id).where(
@@ -232,6 +293,15 @@ def create_message_pair(
     对会话行加锁，使同一会话并发发送时先后串行；首次请求在同一事务中插入用户
     消息和助手 streaming 行。助手行复用相同 client_message_id，以便重试查回原回答。
     已完成请求只重放原答案；失败或断流记录可重新生成，但不会再插入用户消息。
+
+    参数：
+        conversation_id：需要锁定并保存消息的会话主键。
+        user_id：会话所有者主键，随会话 ID 一同验证。
+        content：本轮用户原文；重试时必须与原记录完全一致。
+        client_message_id：可选的客户端幂等键，同一轮用户和助手消息共用。
+
+    返回消息对及是否生成；归属缺失抛出 LookupError，状态或重试冲突抛出
+    ValueError，已提交用户消息缺少助手记录时抛出 RuntimeError。
     """
     now = utc_now_naive()
     with get_session_factory().begin() as session:
@@ -353,6 +423,11 @@ def recent_messages(
     """按归属加载最近上下文，关闭 Session 后再交给 LangGraph/模型调用。
 
     同时限制历史条数、单条消息长度和总字符数；本轮未完成的助手占位行会被排除。
+
+    参数：
+        conversation_id：上下文所在会话主键。
+        user_id：会话所有者主键，用于 SQL 归属限制。
+        excluded_message_id：本轮助手占位消息主键，不进入模型上下文。
     """
     with get_session_factory()() as session:
         rows = session.execute(
@@ -382,7 +457,12 @@ def recent_messages(
 
 
 def _preceding(message: Message, candidate: Message):
-    """比较同一会话内的微秒时间和主键，和历史消息的排序保持一致。"""
+    """构造候选位于基准消息之前的 SQL 条件，按微秒时间及主键比较。
+
+    参数：
+        message：提供比较时间与主键的基准消息。
+        candidate：提供待比较列的消息实体或 ORM 类。
+    """
     return or_(
         candidate.created_at < message.created_at,
         and_(candidate.created_at == message.created_at, candidate.id < message.id),
@@ -390,6 +470,12 @@ def _preceding(message: Message, candidate: Message):
 
 
 def _following(message: Message, candidate: Message):
+    """构造候选位于基准消息之后的 SQL 条件。
+
+    参数：
+        message：提供比较时间与主键的基准消息。
+        candidate：提供待比较列的消息实体或 ORM 类。
+    """
     return or_(
         candidate.created_at > message.created_at,
         and_(candidate.created_at == message.created_at, candidate.id > message.id),
@@ -397,7 +483,12 @@ def _following(message: Message, candidate: Message):
 
 
 def _source_user_for_assistant(session: Session, assistant: Message) -> Message | None:
-    """优先用重试键配对；无键时只认可紧挨着助手行的 user，绝不跨人工/系统行。"""
+    """按重试键或紧邻顺序寻找用户消息，不跨越人工、系统消息；未配对返回 None。
+
+    参数：
+        session：用于查询配对与边界消息的当前数据库会话。
+        assistant：需要追溯用户输入的助手消息实体。
+    """
     if assistant.client_message_id:
         matched = session.scalar(select(Message).where(
             Message.conversation_id == assistant.conversation_id,
@@ -426,7 +517,17 @@ def submit_message_feedback(
     conversation_id: str, user_id: str, message_id: str,
     rating: Literal["satisfied", "unsatisfied"],
 ) -> dict[str, str]:
-    """锁会话和回答行，使并发重试只提交首个评价，并按诉求复制当次快照。"""
+    """锁定所属会话和已完成回答，幂等提交首次评价；负反馈复制当次检索快照。
+
+    参数：
+        conversation_id：评价所属会话主键。
+        user_id：必须拥有该会话的用户主键。
+        message_id：被评价的已完成助手消息主键。
+        rating：满意或未解决的评价值，已有评价不允许更改。
+
+    返回评价字典；归属或消息缺失抛出 LookupError，状态、配对或评价冲突抛出
+    ValueError。评价与低置信度问题记录在同一事务提交。
+    """
     with get_session_factory().begin() as session:
         conversation = session.scalar(select(Conversation).where(
             Conversation.id == conversation_id, Conversation.user_id == user_id,
@@ -490,7 +591,23 @@ def finish_assistant_message(
     handoff: bool = False,
     workflow_state: dict[str, Any] | None = None,
 ) -> bool:
-    """完成回答，并在需要时同一事务转入人工队列；返回是否本次转接。"""
+    """锁定所属会话后保存流式回答终态，并原子保存问题池记录及可选转人工事件。
+
+    参数：
+        message_id：需要结束的助手消息主键。
+        conversation_id：助手消息所属会话主键。
+        user_id：会话所有者主键，查询时一并验证。
+        content：本次最终保存的回答正文，可为中断时已有内容。
+        status：本次要保存的消息状态。
+        citations：回答引用的知识块快照；空值保存为空列表。
+        low_confidence：回答完成时写入问题池的逐诉求记录，包含原问、入口和原因。
+        retrieval_snapshots：生成时冻结的逐诉求检索证据，可为空以区分历史无证据。
+        handoff：完成回答且会话仍为 bot 时，是否转为 waiting 并追加系统消息。
+        workflow_state：仅服务端读取的跨轮业务阶段数据。
+
+    返回本次是否转人工；已非 streaming 时不覆盖终态并返回 False。
+    归属缺失抛出 LookupError；问题池无法关联用户消息时抛出 ValueError 并回滚。
+    """
     now = utc_now_naive()
     with get_session_factory().begin() as session:
         conversation = session.scalar(select(Conversation).where(

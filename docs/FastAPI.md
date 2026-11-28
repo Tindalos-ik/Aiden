@@ -163,7 +163,7 @@ graph TD
     Sse --> Browser
 ```
 
-[remote.ts](../frontend/src/api/remote.ts) 使用 fetch，带 `credentials: 'include'`；本地 Vite 代理把 `/api` 请求转给后端。应用入口 [main.py](../backend/app/main.py) 注册认证、会话、知识来源、RAG、员工接待、主题分类、可观测性和用户/员工售后路由。模块导入只注册应用，表结构由 Alembic 迁移管理。
+[remote.ts](../frontend/src/api/remote.ts) 使用 fetch，带 `credentials: 'include'`；本地 Vite 代理把 `/api` 请求转给后端。应用入口 [main.py](../backend/app/main.py) 注册认证、会话、知识来源、RAG、员工接待、主题分类、可观测性和用户/员工售后路由。模块导入只注册应用，最终表结构由 `models.py` 的 `Base.metadata` 定义，须显式初始化缺失表。
 
 | 模块 | 类/函数与职责 |
 | --- | --- |
@@ -268,9 +268,10 @@ data: {}
 
 ## 9. 启动项目与查看接口
 
-数据库表由 Alembic 管理。根目录 [start.ps1](../start.ps1) 检查本地配置，准备 MySQL、迁移与演示用户，再启动 API 和前端。Milvus 需要独立部署；配置见 [数据库](数据库.md)、[Milvus](Milvus.md)。手动启动后端时，在 backend 目录执行：
+根目录 [start.ps1](../start.ps1) 检查本地配置，准备 MySQL、模型表与演示用户，再启动 API 和前端。模型表初始化读取 `backend/.env`，仅补建当前数据库中的缺失表，不清空数据、不自动修改已有列。Milvus 需要独立部署；配置见 [数据库](数据库.md)、[Milvus](Milvus.md)。手动启动后端时，先在 backend 目录初始化模型表，再启动 API：
 
 ```powershell
+.\.venv\Scripts\python.exe -m scripts.init_database
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 

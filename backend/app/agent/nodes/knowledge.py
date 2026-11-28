@@ -1,3 +1,5 @@
+"""审核当前诉求的知识召回分数与证据充分性，生成引用快照或知识不足记录。"""
+
 import json
 import math
 import re
@@ -17,7 +19,14 @@ from app.config.settings import settings
 
 
 def _faq_tool_payload(messages: list[BaseMessage], start: int = 0) -> dict[str, Any] | None:
-    """只读取本轮 search_faq 的工具结果；历史消息不会加载为 ToolMessage。"""
+    """倒序读取指定消息范围内最近的知识检索结果，解析错误转为错误状态。
+
+    参数：
+        messages：含模型和工具消息的图消息序列；历史消息不会加载为 ToolMessage。
+        start：当前诉求工具消息的起始索引，防止误用前序诉求的检索结果。
+
+    没有 search_faq 消息时返回 None。
+    """
     for message in reversed(messages[start:]):
         if isinstance(message, ToolMessage) and message.name == "search_faq":
             try:
@@ -28,7 +37,13 @@ def _faq_tool_payload(messages: list[BaseMessage], start: int = 0) -> dict[str, 
     return None
 
 def _citation_rows(results: list[dict[str, Any]]) -> list[dict[str, object]]:
-    """把工具结果收窄为可持久化、可在历史消息中展示的来源快照。"""
+    """将知识结果转换为可持久化、可在消息历史展示的来源快照。
+
+    参数：
+        results：按工具返回顺序排列的知识条目；缺少 chunkId 的条目不生成引用行。
+
+    编号沿用原始列表位置，从 1 开始，保留内容、章节及本地或网络来源。
+    """
     return [
         {
             "number": index,
@@ -44,9 +59,20 @@ def _citation_rows(results: list[dict[str, Any]]) -> list[dict[str, object]]:
 
 
 def make_assess_knowledge(model: Runnable[LanguageModelInput, BaseMessage], evaluation: dict[str, Any] | None) -> StateNode[SupportState, None]:
-    """绑定答复模型与评估阈值，证据不足时关闭知识答复权限。"""
+    """绑定模型和检索阈值，创建生成回答之前的知识证据审核节点。
+
+    参数：
+        model：判断证据能否直接回答当前问题的模型，调用时不提供业务工具。
+        evaluation：可选评估配置，threshold 可覆盖在线最低重排分数。
+    """
     async def assess_knowledge(state: SupportState) -> dict[str, Any]:
-        """生成前让模型核对召回证据是否足够，失败问法进入问题池。"""
+        """依次检查检索状态、有效分数和模型充分性结论，未通过时关闭知识答复。
+
+        参数：
+            state：含当前诉求、消息起点及知识检索结果的图状态。
+
+        返回引用快照或受控拒答与知识不足记录；没有知识工具结果则不更新状态。
+        """
         payload = _faq_tool_payload(state.get("messages", []), state.get("request_tool_start", 0))
         if payload is None:
             return {}
@@ -59,6 +85,12 @@ def make_assess_knowledge(model: Runnable[LanguageModelInput, BaseMessage], eval
         )
 
         def refuse(entrypoint: str, reason: str) -> dict[str, Any]:
+            """生成拒答状态及待记录的问题信息，不在此处写入问题池。
+
+            参数：
+                entrypoint：知识不足发生阶段的固定标识。
+                reason：拒答的具体依据，来自检索检查或模型证据判断。
+            """
             return {
                 "direct_reply": _KNOWLEDGE_REFUSAL,
                 "citations": [],

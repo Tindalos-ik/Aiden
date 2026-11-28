@@ -155,7 +155,7 @@ Markdown 来源为 `markdown:<相对路径>`，FAQ 为 `faq:<行 ID>`，挖掘�
 Invoke-RestMethod http://127.0.0.1:8001/health
 ```
 
-接口为 `GET /health`、`GET /v1/models`、`POST /v1/embeddings`；客户端 base URL 带 `/v1`。服务初始 `dimension=null`，第一次编码后才有实测值；控制台显示“维度待验证”，之后核对维度。`verify_embedding_service.ps1` 会实际请求并把探测维度写回本地 `.env`，有配置写副作用。
+接口为 `GET /health`、`GET /v1/models`、`POST /v1/embeddings`；客户端 base URL 带 `/v1`。服务初始 `dimension=null`，第一次编码后才有实测值；控制台显示“维度待验证”，之后核对实测维度与本地 `EMBEDDING_DIMENSION` 和 Milvus 集合是否一致。
 
 CPU 使用 float32，`--fp16` 用于 GPU 配置。运行耗时、模型内存与吞吐需要在部署机器测量。有缓存且不允许下载时可在启动进程环境配置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`、`HF_HOME`；服务故障仍须报错。
 
@@ -264,7 +264,7 @@ python -m scripts.mine_conversation_knowledge list-candidates --status rejected
 | `MINING_QUESTION_SIMILARITY/ANSWER_SIMILARITY` | 0.88 / 0.95 |
 | `MINING_MAX_SEMANTIC_QUESTIONS/REQUIRE_EMBEDDING_FOR_DEDUPE` | 500 / false |
 
-定义见 [`config/conversation_mining.py`](../backend/app/config/conversation_mining.py)。表 `conversation_mining_batches` 与 `conversation_qa_candidates` 由迁移 `0005_conversation_mining` 引入，字段及后续迁移见 [数据层](数据层.md)。
+定义见 [`config/conversation_mining.py`](../backend/app/config/conversation_mining.py)。表 `conversation_mining_batches` 与 `conversation_qa_candidates` 由最终 ORM 模型定义；在 `backend` 目录执行 `python -m scripts.init_database` 可补建缺失表，字段及访问方式见 [数据层](数据层.md)。
 
 ## 低置信度问题审核与补库
 

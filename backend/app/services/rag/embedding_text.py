@@ -35,7 +35,11 @@ QUERY_CATEGORY_LABEL = "用户提问"
 def build_embedding_text(category: str, questions: list[str] | tuple[str, ...], answer: str) -> str:
     """按唯一格式拼接向量化文本。
 
-    输入：category（分类）、questions（真实问法列表，可为空）、answer（知识正文）。
+    参数：
+        category：知识业务分类，拼接前去掉首尾空白。
+        questions：真实问法或章节标题序列；空值与纯空白项不参与拼接。
+        answer：知识正文，拼接前去掉首尾空白。
+
     输出：固定三段、固定顺序、固定标签的 UTF-8 文本；空白问法会被丢弃，全部为空时该行
     整行省略，避免出现“问题：”这样的空标签影响向量语义。
     """
@@ -57,6 +61,9 @@ def build_query_embedding_text(question: str) -> str:
     分类固定用 `QUERY_CATEGORY_LABEL`、答案留空：query 侧没有权威分类和正文，用知识块的真实
     category 去凑会凭空引入“这是什么分类”的猜测；而“问题”段是知识块与 query 唯一共有的语义
     锚点，因此只保留它。
+
+    参数：
+        question：待编码的在线用户问题，作为模板的问题段，答案段保持为空。
     """
     return build_embedding_text(QUERY_CATEGORY_LABEL, [question], "")
 

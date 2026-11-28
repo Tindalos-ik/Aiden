@@ -82,10 +82,17 @@ class _SectionTree:
     """按标题出现顺序保存节点，避免同名标题按文字路径互相覆盖。"""
 
     def __init__(self) -> None:
+        """创建空章节树，根节点按后续标题出现顺序累积。"""
         self.roots: list[_SectionNode] = []
 
     def add(self, parent: _SectionNode | None, title: str, level: int) -> _SectionNode:
-        """在指定父节点下新增章节，即使标题路径与已有章节相同。"""
+        """新增并返回章节节点；同名路径仍保留为独立节点。
+
+        参数：
+            parent：直属父章节；为 None 时添加为根节点。
+            title：已清理 Markdown 标记的可读标题。
+            level：原始标题的井号层级，用于保存章节结构。
+        """
         path = (*parent.path, title) if parent is not None else (title,)
         node = _SectionNode(title=title, level=level, path=path)
         if parent is not None:
@@ -100,14 +107,23 @@ class _SectionTree:
 
 
 def _clean_heading_text(raw: str) -> str:
-    """去掉标题中的链接语法和行内标记，只保留可读标题文本。"""
+    """去掉标题中的链接语法和行内标记，只保留可读标题文本。
+
+    参数：
+        raw：标题匹配得到的原始文本，不包含开头的井号层级。
+    """
     text = _MARKDOWN_LINK.sub(r"\1", raw)
     text = text.replace("**", "").replace("__", "").replace("`", "")
     return text.strip()
 
 
 def _is_table_start(lines: list[str], index: int) -> bool:
-    """判断 index 行是否是表格起始行：本行含竖线且下一行是分隔行。"""
+    """判断指定行及下一行是否符合 Markdown 表格开头的简化识别规则。
+
+    参数：
+        lines：按原始顺序拆分的文档行列表。
+        index：待判断行的有效下标；函数自行检查下一行是否存在。
+    """
     if "|" not in lines[index]:
         return False
     if index + 1 >= len(lines):
@@ -120,6 +136,10 @@ def parse_markdown_document(text: str, fallback_title: str) -> ParsedDocument:
 
     围栏代码块内部的 `#` 和 `|` 不会被当作标题或表格，因此文档中的代码示例不会破坏结构。
     文档开头、第一个标题之前的内容作为前言跳过，不生成知识块。
+
+    参数：
+        text：待解析的 Markdown 全文；只识别 ATX 标题、围栏代码和竖线表格。
+        fallback_title：不存在一级标题时保留的文档名，通常来自文件名。
     """
     lines = text.splitlines()
     tree = _SectionTree()
@@ -204,14 +224,23 @@ def parse_markdown_document(text: str, fallback_title: str) -> ParsedDocument:
 
 
 def category_for(section: SectionData, document_title: str) -> str:
-    """分类使用完整上级标题路径；根章节退回文档标题。"""
+    """返回完整上级标题路径；根章节使用文档标题，标题为空时使用默认分类。
+
+    参数：
+        section：提供章节标题路径的不可变章节。
+        document_title：根章节使用的文档级分类名称。
+    """
     if len(section.path) >= 2:
         return " > ".join(section.path[:-1])
     return document_title or DEFAULT_CATEGORY
 
 
 def is_key_clause(section: SectionData) -> bool:
-    """按章节路径中的标题关键词判断是否为退货、售后这类关键条款。"""
+    """按章节路径中的标题关键词判断是否为退货、售后这类关键条款。
+
+    参数：
+        section：需要检查完整标题路径的章节。
+    """
     return any(keyword in part for part in section.path for keyword in _KEY_CLAUSE_KEYWORDS)
 
 
@@ -224,13 +253,22 @@ def build_document_chunks(
 
     `chunk_section` 保留内容、顺序、章节路径及其他元数据；这里按每块的章节路径补齐完整
     上级标题分类，并让 questions 只使用所属章节标题。
+
+    参数：
+        parsed：已解析的文档标题和章节树，章节前言已在解析时排除。
+        source_title：可选的来源标题，优先于解析所得文档标题用于分类。
+        meter：切分与超长检查使用的长度计量器；省略时使用默认计量器。
     """
     active_meter = meter or get_length_meter()
     document_title = (source_title or parsed.fallback_title or "").strip()
     chunks: list[ChunkDraft] = []
 
     def section_metadata(section: SectionData) -> dict[str, tuple[str, str]]:
-        """索引整棵子树，供递归切出的块按所属章节取分类和标题。"""
+        """递归建立章节路径到分类及标题的映射，供知识块补齐元数据。
+
+        参数：
+            section：本次索引的子树根节点，其子章节按原顺序递归处理。
+        """
         metadata = {
             " > ".join(section.path): (category_for(section, document_title), section.title)
         }
@@ -257,6 +295,10 @@ def build_faq_chunks(
 
     每条 FAQ 天然带真实问题，因此 questions 直接用它的 question 字段，category 用它自己的
     分类。FAQ 答案整条作为一块，不再按章节切分。
+
+    参数：
+        rows：调用方已筛选启用状态的 FAQ 字典列表，读取 answer、question、category。
+        meter：答案长度检查使用的计量器；省略时使用默认计量器。
     """
     active_meter = meter or get_length_meter()
     chunks: list[ChunkDraft] = []
@@ -283,10 +325,19 @@ def build_faq_chunks(
 
 
 def _faq_needs_review(answer: str, meter: LengthMeter) -> bool:
-    """FAQ 答案超过单块预算或含异常长句时标记待人工处理，不做静默截断。"""
+    """判断答案是否超预算或包含异常长句；只返回审核标记，不截断答案。
+
+    参数：
+        answer：去掉首尾空白后的完整 FAQ 答案。
+        meter：用于正文及单句 token 计量的长度计量器。
+    """
     if meter.estimate_tokens(answer) > rag_settings.chunk_budget_tokens:
         return True
     return longest_sentence_tokens(split_sentences(answer), meter) > rag_settings.effective_max_sentence_tokens
 def content_hash(text: str) -> str:
-    """计算块内容的稳定哈希，用于识别内容变更并让旧向量作废。"""
+    """返回正文 UTF-8 编码的 SHA-256 十六进制摘要，供内容变更判断。
+
+    参数：
+        text：需要计算稳定内容标识的原始文本，不在此处清理空白。
+    """
     return sha256(text.encode("utf-8")).hexdigest()

@@ -17,7 +17,12 @@ from . import settings as _settings  # noqa: F401
 
 
 def _env_int(name: str, default: int) -> int:
-    """读取整数环境变量；为空时使用默认值，非法值直接报错而不是静默取默认。"""
+    """读取整数环境变量；空值使用默认值，非法整数抛出 ValueError。
+
+    参数：
+        name：批次规模、重试次数等配置对应的环境变量名称。
+        default：环境变量缺失或去空白后为空时使用的整数。
+    """
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
@@ -25,7 +30,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_float(name: str, default: float) -> float:
-    """读取浮点环境变量。"""
+    """读取浮点环境变量；空值使用默认值，非法数字抛出 ValueError。
+
+    参数：
+        name：模型超时、温度或相似度阈值对应的环境变量名称。
+        default：环境变量缺失或去空白后为空时使用的浮点值。
+    """
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
@@ -33,7 +43,12 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_flag(name: str, default: bool) -> bool:
-    """读取布尔环境变量；接受 1/true/yes 与 0/false/no。"""
+    """读取布尔开关，非空值仅在属于 1、true、yes 时返回真。
+
+    参数：
+        name：待读取的环境开关名称，取值会去除空白并转为小写。
+        default：环境变量缺失或去空白后为空时使用的布尔值。
+    """
     raw = os.getenv(name, "").strip().lower()
     if not raw:
         return default

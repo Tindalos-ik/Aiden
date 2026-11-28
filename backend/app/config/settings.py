@@ -1,7 +1,7 @@
 """后端进程配置。
 
-仅加载模型和 Cookie 相关设置；MySQL DATABASE_URL 由数据库模块按需从进程环境读取，
-避免在模块导入时建立连接或把数据库凭据复制到配置对象。
+集中加载模型、观测开关、Cookie 与对话上下文上限；MySQL DATABASE_URL
+由数据库模块按需从进程环境读取，避免导入配置时建立连接或复制数据库凭据。
 """
 
 import os
@@ -53,9 +53,10 @@ class Settings:
 
     @property
     def openai_thinking_body(self) -> dict[str, dict[str, str]] | None:
-        """构造请求体里的 thinking 参数；未配置或取值非法时返回 None。
+        """构造请求体里的 thinking 参数，未配置时返回 None。
 
-        返回 None 表示调用方不应传该参数，保持服务端默认行为，而不是硬编码一个猜测值。
+        返回 None 表示调用方不应传该参数，保持服务端默认行为。
+        非空配置不属于 enabled、disabled 时抛出 ValueError，避免提交非法请求。
         """
         if not self.openai_thinking_mode:
             return None

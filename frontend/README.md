@@ -68,14 +68,13 @@ API 需在同一目标端口运行；`8100` 只是示例，执行前确认没有
 
 | 入口 | 写入范围 |
 | --- | --- |
-| `CREATE DATABASE`、`GRANT` | 新演示库及权限，不删除原库 |
-| `alembic upgrade head` | 目标库表、约束、`alembic_version`；`0011` 删除旧 `unanswered_questions`，本流程使用新库 |
+| `scripts.init_database` | 读取 `backend/.env`，仅在当前数据库中创建缺失的最终模型表；不新建数据库、不清空数据、不自动修改已有列 |
 | `scripts.init_demo_users` | 仅新增 `users` 的 maya/chen 身份；冲突回滚，不重置已有密码 |
 | `sql/test.sql` | `users`、`login_sessions`、`products`、`product_skus`、`orders`、`order_items`、`shipments`、`tracking_events`、`after_sale_requests`、`policies`、`faq`、`conversations`、`messages`、`tickets`、`low_confidence_questions` |
 | `scripts.init_staff_user` | 仅新增员工 `users`；邮箱冲突拒绝 |
 | `import-markdown`、可选 `import-faq` | `knowledge_chunks`；来源更新可作废旧块并清理旧向量 |
 | `vectorize` | 指定 Milvus 集合与 MySQL 块的向量 ID/状态；扫描目标库 pending 块 |
-| `start.ps1` | 启动 MySQL，自动迁移、初始化普通演示用户，再启动 API/Vite；不导入业务 SQL、知识，不创建员工 |
+| `start.ps1` | 启动 MySQL，补建缺失模型表、初始化普通演示用户，再启动 API/Vite；不导入业务 SQL、知识，不创建员工 |
 
 `start.ps1 -EnableConversationMining` 另启定时挖掘，会调用模型并写挖掘/知识数据。本基线不启用该参数。API 导入不自动建表；初始化和批次有幂等约束，也仍然属于写操作。
 
@@ -100,36 +99,25 @@ cd ..
 
 编辑未提交的配置，填写实际密码和模型密钥。`backend/.env` 与 `deploy/.env.mysql` 的 `DATABASE_URL` 必须完全相同。聊天至少需要 `OPENAI_API_KEY` 和 `OPENAI_MODEL`；兼容地址由 `OPENAI_BASE_URL` 指定。使用示例 DeepSeek 工具链时显式设置 `OPENAI_THINKING_MODE=disabled`，避免思考模式对 `reasoning_content` 的要求与服务端合成工具消息冲突。不要打印密钥、Cookie、完整连接串或把凭据写进命令历史。
 
-### 3.2 新建独立库并迁移
+### 3.2 初始化当前数据库的模型表
 
-演示库名使用 `aiden_demo`；若已有数据，先只读审阅，选择另一未使用名称。现有知识可能混有多个版本，单文件导入不会撤回其他来源。更换 Milvus 集合也不会自动重建 MySQL 中已标为 `vectorized` 的块，因此本流程同时使用新库和新集合。
+沿用本地配置中当前使用的数据库，保留现有数据，不另外建库。以下业务 SQL 命令中的 `aiden_demo` 仅为目标库名示例，须替换为已确认的实际库名。现有知识可能混有多个版本，单文件导入不会撤回其他来源；更换 Milvus 集合也不会自动重建 MySQL 中已标为 `vectorized` 的块，集合转换或重新编码见 [Milvus](../docs/Milvus.md#更新清理与迁移)。
 
 仓库 Compose 只部署 MySQL；先在本地配置好密码，再执行：
 
 ```powershell
 docker compose --env-file deploy/.env.mysql -f deploy/compose.mysql.yml up -d mysql
-docker compose --env-file deploy/.env.mysql -f deploy/compose.mysql.yml exec mysql mysql -u root -p
 ```
 
-在 MySQL 客户端审阅并执行，应用账号按本机配置调整：
+最终结构以 `backend/app/persistence/mysql/models.py` 的 `Base.metadata` 为唯一来源。初始化入口沿用 `app.config` 的 settings 加载方式读取 `backend/.env`，只补建缺失表，不改变已有列、索引或约束；缺列不能靠重复初始化修复。
 
-```sql
-CREATE DATABASE aiden_demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-GRANT ALL PRIVILEGES ON aiden_demo.* TO 'aiden'@'%';
-```
-
-执行 `exit;` 回 PowerShell。把两个本地配置的连接串都改向新库。已有数据卷不会因修改 `MYSQL_DATABASE` 自动创建新库。
-
-Alembic 和普通演示用户脚本不自动加载 `.env`，先捕获赋值，缺项立即停止：
+在 `backend` 目录执行 `python -m scripts.init_database`。普通演示用户脚本需要进程 `DATABASE_URL`，随后从本地配置捕获赋值，缺项立即停止：
 
 ```powershell
 cd backend
+.\.venv\Scripts\python.exe -m scripts.init_database
 $env:DATABASE_URL = (& .\.venv\Scripts\python.exe -c "import sys; from dotenv import dotenv_values; url=(dotenv_values('.env', interpolate=False).get('DATABASE_URL') or '').strip(); sys.exit('Missing DATABASE_URL in backend/.env') if not url else None; print(url)")
 if ($LASTEXITCODE -ne 0 -or !$env:DATABASE_URL) { throw 'Cannot load DATABASE_URL; stop preparation.' }
-.\.venv\Scripts\alembic.exe -c alembic.ini heads
-# 当前源码迁移 head 为 0012_topic_classification；以下开始写目标库
-.\.venv\Scripts\alembic.exe -c alembic.ini upgrade head
-.\.venv\Scripts\alembic.exe -c alembic.ini current
 .\.venv\Scripts\python.exe -m scripts.init_demo_users
 cd ..
 ```
@@ -191,7 +179,7 @@ RAG_RERANKER_MODEL=BAAI/bge-reranker-v2-m3
 
 如果提供 tokenizer 路径，必须是 bge-small 的 `tokenizer.json`；留空使用有安全余量的字符估算。在线/离线保持模型、维度、归一化配置一致，不混用不同模型的同维向量。reranker 在 API 内通过 FlagEmbedding 加载，部署者需提供权重或真实本地模型目录。
 
-`.env` 不覆盖已有进程环境。执行建库和启动前检查旧 `EMBEDDING_*`、`MILVUS_*`、`RAG_*`、`OPENAI_*` 覆盖值，使其与已审阅配置一致；不要打印秘密。新窗口执行迁移时还需重做上面的 `DATABASE_URL` 捕获赋值。
+`.env` 不覆盖已有进程环境。执行建库和启动前检查旧 `DATABASE_URL`、`EMBEDDING_*`、`MILVUS_*`、`RAG_*`、`OPENAI_*` 覆盖值，使其与已审阅配置一致；不要打印秘密。新窗口运行普通演示用户脚本时还需重做上面的 `DATABASE_URL` 捕获赋值。
 
 Milvus 由操作者独立部署，需提供完整 standalone 服务；采用外置 etcd/MinIO 时同时准备对应依赖。使用 embedded etcd/local storage 的部署需按该模式配置。宿主健康端口 `9092` 仅是既有演示约定，按实际部署调整：
 
@@ -258,5 +246,5 @@ SSE 的 `delta` 是尚未核验的草稿，`final` 完整替换正文及引用�
 
 ## 6. 历史记录与验收范围
 
-原文的 2026-09-30 记录描述过独立演示库/集合的订单物流、知识引用、退款确认、人工接管和越权拒绝代表场景；它未覆盖完整并发、多诉求及全部页面。原文 2026-10-08 记录描述普通用户主题页重定向、API 401/403 与一次授权 `0012` 迁移，员工实际分类和评测仍未完成。后续合成主题实验另见[主题分类器历史记录](../docs/主题分类器.md#历史记录与证据范围)。
+原文的 2026-09-30 记录描述过独立演示库/集合的订单物流、知识引用、退款确认、人工接管和越权拒绝代表场景；它未覆盖完整并发、多诉求及全部页面。原文 2026-10-08 记录描述普通用户主题页重定向及 API 401/403，员工实际分类和评测仍未完成。后续合成主题实验另见[主题分类器历史记录](../docs/主题分类器.md#历史记录与证据范围)。
 

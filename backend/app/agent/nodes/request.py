@@ -1,3 +1,5 @@
+"""收尾单项诉求，冻结工具证据与检索快照，推进索引并清除不可跨项复用的权限。"""
+
 import json
 import math
 from typing import Any
@@ -11,7 +13,14 @@ from app.agent.state import SupportState
 
 
 def finish_request(state: SupportState) -> dict[str, Any]:
-    """冻结当前项的事实与澄清结果，随后继续下一项。"""
+    """冻结当前项的工具事实、引用和退款阶段，推进到下一项诉求。
+
+    参数：
+        state：含当前诉求索引、工具消息起点及各节点处理结果的图状态。
+
+    返回追加后的结果列表与重置状态；工具 JSON 非法时记录错误状态，
+    当前索引已超出诉求列表时返回空更新。检索快照保留有限数值分数，排除布尔值和非有限值。
+    """
     index = state.get("request_index", 0)
     requests = state.get("requests", [])
     if index >= len(requests):
@@ -32,6 +41,8 @@ def finish_request(state: SupportState) -> dict[str, Any]:
         tool["payload"] for tool in reversed(tool_results) if tool["name"] == "search_faq"
     ), None)
     source_text = _latest_user_text(state.get("messages", []))
+    # 多诉求仅将能逐字核验的片段当作原问题；无法核验时使用本项补全问题，
+    # 避免把某项检索证据绑定到整条用户消息中的其他诉求。
     quote = requests[index].get("original_question_quote")
     raw_question = (quote.strip() if isinstance(quote, str) and quote.strip()
                     and quote.strip() in source_text else

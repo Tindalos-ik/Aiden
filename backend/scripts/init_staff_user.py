@@ -19,7 +19,11 @@ from app.persistence.mysql.models import User
 
 
 def create_staff_user() -> str:
-    """仅新增不存在的 staff；邮箱冲突时整个事务不写入任何用户数据。"""
+    """从 AIDEN_STAFF_* 环境变量创建新员工账号并返回规范化邮箱。
+
+    校验邮箱、姓名与密码长度后生成随机盐和密码摘要，在单个事务中新增用户；
+    配置无效或邮箱已存在时抛出 ValueError，不覆盖已有账号。
+    """
     email = os.getenv("AIDEN_STAFF_EMAIL", "").strip().lower()
     name = os.getenv("AIDEN_STAFF_NAME", "").strip()
     password = os.getenv("AIDEN_STAFF_PASSWORD", "")

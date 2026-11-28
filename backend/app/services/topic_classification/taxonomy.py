@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def load_taxonomy() -> dict:
+    """读取相邻标签定义，校验十七类的唯一性、版本及包含排除边界后返回。"""
     payload = json.loads(Path(__file__).with_name('taxonomy.json').read_text(encoding='utf-8'))
     ids = [x['id'] for x in payload['labels']]
     if len(ids) != 17 or len(set(ids)) != 17 or 'other' not in ids or not payload.get('version'):
@@ -21,6 +22,13 @@ LABEL_IDS = tuple(x['id'] for x in _TAXONOMY['labels'])
 
 
 def validate_labels(labels) -> list[str]:
+    """验证标签合法、不重复且 other 互斥，再按分类体系顺序返回。
+
+    参数：
+        labels：待验证的主题标识可迭代对象。
+
+    未知、重复或互斥冲突时抛出 ValueError。
+    """
     values = list(labels)
     if len(values) != len(set(values)) or any(x not in LABEL_IDS for x in values):
         raise ValueError('unknown or duplicate topic label')

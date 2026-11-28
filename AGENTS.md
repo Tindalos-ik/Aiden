@@ -4,7 +4,7 @@
 
 ## 项目概况
 
-Aiden 是一个智能订单客服原型。当前技术栈是 React、TypeScript、Vite 前端，Python、FastAPI、LangGraph 后端，以及 MySQL、Milvus、SQLAlchemy 和 Alembic。前端有 mock 与 remote 两种 API 模式。
+Aiden 是一个智能订单客服原型。当前技术栈是 React、TypeScript、Vite 前端，Python、FastAPI、LangGraph 后端，以及 MySQL、Milvus 和 SQLAlchemy。前端有 mock 与 remote 两种 API 模式。
 
 当前已实现本人订单/物流/售后/工单查询、知识检索与证据闸门、售后申请和员工处理、站内人工排队接管及审核补库。Agent 工具由服务端静态注册、按意图白名单合成调用，不是模型自主选择工具的 ReAct。退款审核通过不代表外部支付退款到账。
 
@@ -18,7 +18,7 @@ Aiden 是一个智能订单客服原型。当前技术栈是 React、TypeScript�
 .
 ├─ AGENT.md                         # 本项目开发与协作约定
 ├─ AGENTS.md                        # Agent 自动发现入口，指向本文件
-├─ start.ps1                        # 本地 MySQL、迁移、演示用户、API 与前端启动脚本
+├─ start.ps1                        # 本地 MySQL、表初始化、演示用户、API 与前端启动脚本
 ├─ backend/
 │  ├─ app/
 │  │  ├─ agent/                     # LangGraph 状态与图编排
@@ -31,8 +31,7 @@ Aiden 是一个智能订单客服原型。当前技术栈是 React、TypeScript�
 │  │  └─ services/
 │  │     ├─ rag/                    # 切块、建库、检索、历史挖掘、审核问题池与控制台
 │  │     └─ tools/                  # 静态注册的订单、物流、知识、售后和工单工具
-│  ├─ alembic/versions/             # 数据库结构迁移
-│  ├─ scripts/                      # 演示用户、知识建库、embedding 服务与历史挖掘脚本
+│  ├─ scripts/                      # 数据库初始化、演示用户、知识建库、embedding 与历史挖掘脚本
 │  ├─ knowledge/                    # 演示知识素材；按明确清单导入，不视为正式政策
 │  └─ evals/                        # 离线 RAG 评估入口与题集
 ├─ frontend/

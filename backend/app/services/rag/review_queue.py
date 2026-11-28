@@ -17,6 +17,8 @@ from app.services.rag.sanitization import contains_redacted_marker, redact_sensi
 
 
 class _Normalization(BaseModel):
+    """模型标准化结果：是否可复用、规范问题及仅供人工参考的示例答案。"""
+
     model_config = ConfigDict(extra="forbid")
     reusable: bool
     normalized_question: str = Field(max_length=500)
@@ -24,6 +26,8 @@ class _Normalization(BaseModel):
 
 
 class _Match(BaseModel):
+    """模型归并结论，只允许返回候选标识或无匹配。"""
+
     model_config = ConfigDict(extra="forbid")
     candidate_id: str | None
 
@@ -32,6 +36,7 @@ class ReviewModel:
     """复用抽取模型配置；每次只发送一条脱敏原话或有限待审候选。"""
 
     def __init__(self) -> None:
+        """校验抽取模型配置并创建异步客户端；配置缺失时拒绝初始化。"""
         from openai import AsyncOpenAI
 
         if not mining_settings.llm_configured:
@@ -41,6 +46,12 @@ class ReviewModel:
                                   timeout=mining_settings.llm_timeout)
 
     async def _ask(self, system: str, payload: dict) -> dict:
+        """发送固定格式的模型请求并解析 JSON 对象，空响应或非对象输出会报错。
+
+        参数：
+            system：约束标准化或同义判定行为的系统提示。
+            payload：待处理的脱敏问题及有限候选，作为不可信用户数据发送。
+        """
         response = await self.client.chat.completions.create(
             model=mining_settings.llm_model,
             messages=[{"role": "system", "content": system},
@@ -56,6 +67,11 @@ class ReviewModel:
         return result
 
     async def normalize(self, raw: str) -> _Normalization:
+        """将脱敏原话整理为可复用问题与参考答案，并拒绝无效或含敏感信息的结果。
+
+        参数：
+            raw：已经脱敏的用户原话，不允许模型补充未提供的业务事实。
+        """
         result = _Normalization.model_validate(await self._ask(
             "把这条用户原话整理为一个可复用、单句的 FAQ 问题，保留商品型号、否定、时间范围、"
             "政策版本及所有业务条件；不可推测或补充用户没说的事实。纯寒暄、仅查询个人订单/"
@@ -75,6 +91,12 @@ class ReviewModel:
         return _Normalization(reusable=True, normalized_question=question, example_answer=answer)
 
     async def match(self, question: str, candidates: list[tuple[str, str]]) -> str | None:
+        """判定问题能否与给定候选同义合并，返回候选标识或 None。
+
+        参数：
+            question：本次标准化后的新问题。
+            candidates：允许选择的候选标识与问题文本；空列表直接返回 None。
+        """
         if not candidates:
             return None
         verdict = _Match.model_validate(await self._ask(
@@ -93,7 +115,19 @@ class ReviewModel:
 
 # 字符重合只在候选已缩小之后排序，最终语义与业务条件由模型判断。
 def _rank_candidates(question: str, rows: list[tuple[str, str]], limit: int = 20) -> list[tuple[str, str]]:
+    """按二元字重合与文本相似度排序，保留供模型判断的有限候选。
+
+    参数：
+        question：待归并的新问题。
+        rows：候选标识与候选问题组成的列表。
+        limit：返回的最高排名候选数量。
+    """
     def terms(value: str) -> set[str]:
+        """去除空白并转小写，提取文本中连续两个字符组成的集合。
+
+        参数：
+            value：参与字符重合度计算的问题文本。
+        """
         compact = re.sub(r"\s+", "", value.lower())
         return {compact[i:i + 2] for i in range(len(compact) - 1)}
 
@@ -106,7 +140,13 @@ def _rank_candidates(question: str, rows: list[tuple[str, str]], limit: int = 20
 
 async def _semantic_candidates(question: str, rows: list[tuple[str, str]],
                                cache: dict[tuple[str, str], list[float]]) -> list[tuple[str, str]]:
-    """超过模型候选窗口时用现有 BGE-M3 先语义召回，再由模型核对业务条件。"""
+    """候选超过模型窗口时用 BGE-M3 召回最多二十条，再交给模型核对业务条件。
+
+    参数：
+        question：本次待归并的问题，用于生成查询向量。
+        rows：全部待审候选的标识与问题文本。
+        cache：按候选标识和文本缓存向量的可变字典，缺失向量会写入其中。
+    """
     if len(rows) <= 20:
         return rows
     from app.services.rag.embedding import EmbeddingClient
@@ -119,6 +159,11 @@ async def _semantic_candidates(question: str, rows: list[tuple[str, str]],
     query = (await asyncio.to_thread(client.embed_documents, [question]))[0]
 
     def cosine(other: list[float]) -> float:
+        """计算候选向量与闭包内查询向量的余弦相似度，零向量返回零。
+
+        参数：
+            other：待排序候选的问题向量。
+        """
         dot = sum(a * b for a, b in zip(query, other))
         denominator = sum(a * a for a in query) ** 0.5 * sum(b * b for b in other) ** 0.5
         return dot / denominator if denominator else 0
@@ -128,7 +173,14 @@ async def _semantic_candidates(question: str, rows: list[tuple[str, str]],
 
 async def organize(*, on_progress: Callable[[str], None] | None = None,
                    model: ReviewModel | None = None) -> dict[str, int]:
-    """游标批扫未归并记录；模型失败保留原始行并记录可重试原因。"""
+    """游标批扫未归并原话，脱敏、标准化并归并，返回处理结果计数。
+
+    模型调用期间不持有归并事务；候选快照变化时重新判定，失败原话保留并记录可重试原因。
+
+    参数：
+        on_progress：每处理一条原话后接收中文进度的可选回调。
+        model：可选的标准化及归并模型；未提供时按抽取模型配置创建。
+    """
     active_model = model or ReviewModel()
     counts = {"processed": 0, "created": 0, "merged": 0, "already": 0, "failed": 0}
     vectors: dict[tuple[str, str], list[float]] = {}
@@ -172,7 +224,13 @@ async def organize(*, on_progress: Callable[[str], None] | None = None,
 
 
 def sync_approved(review_id: str) -> dict:
-    """短事务领租约、执行既有 FAQ 导入/向量补齐、按本 FAQ 块状态回写。"""
+    """领取短事务同步租约，复用 FAQ 导入与向量补齐，并返回最新审核详情。
+
+    导入失败会按租约回写安全错误；未领到租约时只读取详情，不重复同步。
+
+    参数：
+        review_id：已人工核准、需要同步到知识库的审核记录标识。
+    """
     claimed = repo.claim_sync(review_id)
     if claimed is None:
         return repo.review_detail(review_id)

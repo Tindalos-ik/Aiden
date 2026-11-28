@@ -28,6 +28,12 @@ HUMAN_STATUSES = frozenset({"confirmed", "uncertain", "insufficient_context"})
 
 
 def _scope(start_at: datetime | None, end_at: datetime | None):
+    """构造来源创建时间的左闭右开 SQL 范围。
+
+    参数：
+        start_at：包含该时刻的时间下界；None 不限制。
+        end_at：不包含该时刻的时间上界；None 不限制。
+    """
     filters = []
     if start_at is not None:
         filters.append(LowConfidenceQuestion.created_at >= start_at)
@@ -40,7 +46,16 @@ def list_source_batch(
     *, start_at: datetime | None = None, end_at: datetime | None = None,
     after: tuple[datetime, str] | None = None, limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """限量游标读取来源；返回脱敏原话输入，不读归并 normalized_question。"""
+    """按创建时间与主键游标读取原始来源，返回原问及用于绑定脱敏输入的摘要。
+
+    参数：
+        start_at：来源创建时间下界，包含该时刻。
+        end_at：来源创建时间上界，不包含该时刻。
+        after：上一批末尾创建时间与主键组成的排他游标，None 从头读取。
+        limit：本批条数，须在 1 至 1000 之间，否则抛出 ValueError。
+
+    不读取归并问题 normalized_question；输入摘要按主题分类模块规则生成。
+    """
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
     predicates = _scope(start_at, end_at)
@@ -85,7 +100,19 @@ def persist_prediction(
     *, source_id: str, input_hash_value: str, scores: dict[str, float],
     predicted_labels: list[str], status: str, model_version: str, taxonomy_version: str,
 ) -> str:
-    """核对来源hash后按来源/输入/模型版本幂等写预测；旧输入绝不成为current。"""
+    """核对锁定来源的当前输入摘要，以来源、输入和模型版本幂等保存预测。
+
+    参数：
+        source_id：原始低置信度问题主键。
+        input_hash_value：推理时输入摘要，须与来源当前摘要一致。
+        scores：完整 LABEL_IDS 到概率的映射，各值须为 0 至 1 的有限数。
+        predicted_labels：预测标签列表，须通过当前分类体系校验。
+        status：predicted 或 uncertain；uncertain 必须且只能对应空标签。
+        model_version：产生预测的模型版本，用于唯一键和统计隔离。
+        taxonomy_version：分类体系版本，须等于当前 TAXONOMY_VERSION。
+
+    返回 persisted 或 stale_source；参数不符抛出 ValueError。核验与幂等写入在同一事务。
+    """
     labels = validate_labels(predicted_labels)
     if status not in {"predicted", "uncertain"}:
         raise ValueError("invalid prediction status")
@@ -117,6 +144,14 @@ def persist_prediction(
 
 
 def _current_predictions(session, *, model_version: str, start_at, end_at):
+    """读取指定版本且输入摘要、分类体系均仍有效的预测。
+
+    参数：
+        session：调用方管理的只读数据库会话。
+        model_version：仅保留该模型版本的预测。
+        start_at：来源创建时间下界，包含该时刻。
+        end_at：来源创建时间上界，不包含该时刻。
+    """
     rows = session.execute(
         select(
             LowConfidenceQuestion.id,
@@ -143,7 +178,15 @@ def _current_predictions(session, *, model_version: str, start_at, end_at):
 
 def statistics(*, model_version: str, start_at: datetime | None = None,
                 end_at: datetime | None = None) -> dict[str, Any]:
-    """指定模型版本/current taxonomy下分别统计原始来源、模型、人工与归并唯一数。"""
+    """分别统计当前来源、有效模型预测、人审和归并问题的多标签数量。
+
+    参数：
+        model_version：统计所用预测模型版本。
+        start_at：来源创建时间下界，包含该时刻；None 不限制。
+        end_at：来源创建时间上界，不包含该时刻；None 不限制。
+
+    人审独立于模型版本。归并标签按问题去重，关联问题热度保留全生命周期口径。
+    """
     with get_session_factory()() as session:
         sources = session.execute(
             select(
@@ -180,6 +223,11 @@ def statistics(*, model_version: str, start_at: datetime | None = None,
     human_count = len(current_human)
 
     def tally(rows):
+        """汇总记录状态与多标签次数，同一记录可同时计入多个标签。
+
+        参数：
+            rows：当前有效的模型预测或人工审核结果行列表。
+        """
         label_counts = {label: 0 for label in LABEL_IDS}
         statuses: dict[str, int] = {}
         for row in rows:
@@ -201,6 +249,12 @@ def statistics(*, model_version: str, start_at: datetime | None = None,
     source_reviews = {row.id: row.matched_review_id for row in sources if row.matched_review_id is not None}
 
     def merged_label_counts(rows, label_field):
+        """按归并问题合并来源标签，再统计每个标签覆盖的问题数。
+
+        参数：
+            rows：需要汇总的当前有效模型或人工结果行。
+            label_field：行中存放标签列表的属性名。
+        """
         labels_by_review: dict[str, set[str]] = {}
         for row in rows:
             source_id = row.source_id if hasattr(row, "source_id") else row.id
@@ -231,7 +285,18 @@ def record_human_review(
     *, source_id: str, input_hash_value: str, staff_id: str, labels: list[str],
     status: str, note: str | None = None,
 ) -> dict[str, Any]:
-    """人工最终标注只绑定当前脱敏输入，员工身份与变更审计在同一短事务核验。"""
+    """在同一事务核验员工与当前输入，锁定人审记录并追加前后值审计。
+
+    参数：
+        source_id：被标注的原始问题主键。
+        input_hash_value：人工查看时的输入摘要，来源变化后不允许提交。
+        staff_id：实际操作员工主键，须存在且角色为 staff。
+        labels：人工标签列表，confirmed 必须非空，其余状态必须为空。
+        status：confirmed、uncertain 或 insufficient_context。
+        note：可选人工审核备注，随审核与审计记录保存。
+
+    返回最终标注字段；来源或员工缺失抛出 LookupError，状态或输入冲突抛出 ValueError。
+    """
     labels = validate_labels(labels)
     if status not in HUMAN_STATUSES:
         raise ValueError("invalid human review status")
@@ -275,7 +340,7 @@ def record_human_review(
                 "labels": labels, "status": status, "reviewed_by_id": staff_id}
 
 def readiness() -> dict:
-    """只读检查实际表与消费者所需列，不执行迁移。"""
+    """只读检查实际表与消费者所需列，不修改数据库结构。"""
     from sqlalchemy import inspect
     tables = (LowConfidenceQuestion, Message, ReviewQueue, TopicClassificationPrediction,
               TopicClassificationHumanReview, TopicClassificationHumanAudit)
@@ -296,13 +361,25 @@ def readiness() -> dict:
 
 
 def model_versions() -> list[str]:
+    """只读返回预测表出现过的模型版本，去重后按字符串升序排列。"""
     with get_session_factory()() as session:
         return sorted(session.scalars(select(TopicClassificationPrediction.model_version).distinct()).all())
 
 
 def result_rows(*, model_version=None, start_at=None, end_at=None, source_id=None,
                 topic=None, status=None, current_prediction=None, has_human=None) -> list[dict]:
-    """当前输入单独匹配；最新旧预测、人审不能冒充 current。仅输出主题脱敏问题。"""
+    """返回脱敏来源及当前、最新历史结果；旧输入或旧分类体系不能冒充当前预测。
+
+    参数：
+        model_version：可选模型版本过滤值，空值读取所有版本。
+        start_at：来源创建时间下界，包含该时刻。
+        end_at：来源创建时间上界，不包含该时刻。
+        source_id：可选的原始问题主键精确过滤值。
+        topic：可选当前模型预测标签过滤值，不匹配历史预测。
+        status：可选当前预测状态；无当前预测按 unclassified 判断。
+        current_prediction：可选布尔值，过滤是否存在当前有效预测。
+        has_human：可选布尔值，过滤是否存在匹配当前输入的人工审核。
+    """
     from app.services.topic_classification.data import prepare_input
     predicates = _scope(start_at, end_at)
     if source_id is not None:
@@ -328,6 +405,12 @@ def result_rows(*, model_version=None, start_at=None, end_at=None, source_id=Non
     for source in sources:
         digest = input_hash(source.original_question)
         def pack(row, human=False):
+            """抽取单条历史结果字段，并按当前来源摘要判定有效性。
+
+            参数：
+                row：模型预测或人工审核实体。
+                human：是否按人工审核字段序列化；人工结果不校验分类体系版本。
+            """
             fields = ("id", "input_hash", "labels", "status", "reviewed_by_id", "created_at", "updated_at") if human else (
                 "id", "input_hash", "scores", "predicted_labels", "status", "model_version", "taxonomy_version", "created_at", "updated_at")
             value = {k: getattr(row, k) for k in fields}

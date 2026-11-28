@@ -51,8 +51,8 @@ from .knowledge import content_hash
 from .sanitization import redact_sensitive_text
 
 # 正式知识的来源类型与内容类型。
-# source_type 复用 0004 迁移中已允许的 'conversation'；content_type 标为可读的“对话挖掘问答”，
-# 便于在 knowledge_chunks 与 Milvus 里区分“文档切分出来的块”和“从历史对话挖出来的问答”。
+# source_type 使用模型约束允许的 'conversation'；content_type 标为可读的“对话挖掘问答”，
+# 便于在 knowledge_chunks 与 Milvus 里区分文档知识块和对话抽取问答。
 SOURCE_TYPE_CONVERSATION = "conversation"
 CONTENT_TYPE_MINED_QA = "对话挖掘问答"
 # 来源标识前缀。来源标识按“规范化问法集合”确定，因此同一组真实问法重复入库时只覆盖同一行。
@@ -147,6 +147,7 @@ class _KnowledgeItem:
     answer: str = ""
 
     def __post_init__(self) -> None:
+        """未指定代表答案时，从现有答案分组中选取最长表述。"""
         # 代表答案取最长的一条：语义等价时，更长的表述信息更完整，也更适合作为检索返回内容。
         if not self.answer:
             self.answer = max((entry.group.answer for entry in self.entries), key=len)
@@ -188,12 +189,19 @@ def normalize_question(question: str) -> str:
 
     只用于分组与展示去重，不改变入库的 questions 文本——正式知识必须保留对话中的真实问法原文，
     规范化后的形式仅在内部比较时使用。
+
+    参数：
+        question：待比较的真实问题文本，原文不会被修改。
     """
     return _PUNCTUATION.sub("", question).strip().lower()
 
 
 def _question_group_key(question: str) -> str:
-    """问法分组的稳定键；同时用作知识来源标识的一部分。"""
+    """对规范化问法生成稳定哈希，供分组与来源标识使用。
+
+    参数：
+        question：需要确定分组归属的问题原文。
+    """
     return sha256(normalize_question(question).encode("utf-8")).hexdigest()
 
 
@@ -203,6 +211,9 @@ def _source_id_for_questions(questions: Iterable[str]) -> str:
     用问法集合而不是会话或批次来标识来源，是为了让“同一组真实问法”在每次运行中都映射到同一个
     来源：`upsert_source_chunks` 的作废判定是“同一来源内本次未生成的块”，来源稳定，重复运行才
     不会把已经向量化的块置为 superseded。问法集合排序后参与哈希，因此问法顺序变化不影响标识。
+
+    参数：
+        questions：同一条知识收集到的真实问法，可为任意可迭代文本集合。
     """
     normalized = sorted({normalize_question(question) for question in questions if normalize_question(question)})
     digest = sha256("\n".join(normalized).encode("utf-8")).hexdigest()
@@ -221,6 +232,9 @@ def build_turns(messages: list[MiningMessageRow]) -> list[tuple[int, MiningMessa
 
     返回 `(序号, 用户消息, 答案消息)`，序号从 0 开始且只依赖消息顺序，因此重跑同一批消息得到
     完全相同的编号，依据定位与候选幂等键都基于它。
+
+    参数：
+        messages：按会话顺序提供的可信消息，用户消息与随后有效答案配对。
     """
     turns: list[tuple[int, MiningMessageRow, MiningMessageRow]] = []
     pending_questions: list[MiningMessageRow] = []
@@ -250,6 +264,9 @@ def _turns_to_conversation_turns(
 
     脱敏放在这里而不是模型响应之后：送进模型的内容本身就不该带手机号、地址、订单号，模型即使
     照抄也抄不到敏感值。
+
+    参数：
+        turns：带序号、用户消息和答案消息的轮次列表，来源标识会保留在转换结果中。
     """
     return [
         ConversationTurn(
@@ -279,6 +296,11 @@ def _pack_conversation_turns(
 
     返回值里的第二个数是“签名已存在的窗口数”，用于判断本次是否真的还有新工作；已存在的窗口说明
     之前已经处理过，不计入新建。
+
+    参数：
+        conversation_id：这些轮次所属的会话标识，参与批次幂等签名。
+        turns：按会话顺序排列且已脱敏的完整问答轮次。
+        message_by_id：来源消息标识到记录的映射，用于取角色和批次首尾时间。
     """
     created = 0
     existing = 0
@@ -335,6 +357,9 @@ def create_batches_for_run(*, run_limit: int) -> tuple[int, int]:
     读取是增量的：每个会话从“已处理批次的最后消息时间”之后继续读，已处理过的消息不会被再次读取，
     因此重复运行不会重复抽取同一批消息。会话按最早活动时间升序处理，积压数据按时间顺序补齐。
     新建批次数达到 `run_limit` 时停止，剩余消息留给下一次运行。
+
+    参数：
+        run_limit：新建批次数达到此值后不再开始下一个会话；当前会话装箱可产生多个批次。
     """
     conversation_ids = staging_repo.list_conversations_with_trusted_messages(
         mining_settings.max_conversations_per_run
@@ -357,7 +382,11 @@ def create_batches_for_run(*, run_limit: int) -> tuple[int, int]:
 
 
 def _oversized_turns(turns: list[ConversationTurn]) -> bool:
-    """判断这批对话是否因单轮过大而无法抽取。"""
+    """判断批次是否仅有一轮且该轮超过配置字符上限。
+
+    参数：
+        turns：待抽取批次内已经脱敏的问答轮次。
+    """
     return len(turns) == 1 and (
         len(turns[0].question) + len(turns[0].answer) > mining_settings.max_batch_chars
     )
@@ -374,8 +403,19 @@ def run_extraction(
 
     只做抽取与暂存。待处理批次全部抽取完成后由 `run_promotion` 做整体去重与入库；
     旧轮次已抽取的批次会保留在暂存池，直至全部批次可一起去重。
+
+    参数：
+        run_id：当前任务轮次标识，用于认领批次并汇总统计。
+        client：执行结构化问答抽取的模型客户端。
+        max_batches：本轮最多认领处理的批次数；None 使用挖掘配置。
+        on_progress：可选进度回调，接收阶段、跳过或失败说明。
     """
     def report(message: str) -> None:
+        """将抽取阶段进度转交给可选回调。
+
+        参数：
+            message：本阶段生成的中文进度说明。
+        """
         if on_progress is not None:
             on_progress(message)
 
@@ -444,6 +484,9 @@ def _read_batch_messages(batch: MiningBatchRow) -> list[MiningMessageRow]:
 
     不按时间重新查询而是按 `message_ids` 取回，是为了让抽取看到的顺序与建立批次签名时的顺序完全
     一致；重跑同一批次时上下文不变，模型看到的输入也完全一样。
+
+    参数：
+        batch：包含会话标识及固定消息标识序列的批次记录。
     """
     messages = staging_repo.list_trusted_messages(
         batch.conversation_id, after=None, limit=staging_repo.MESSAGE_READ_LIMIT
@@ -455,7 +498,12 @@ def _read_batch_messages(batch: MiningBatchRow) -> list[MiningMessageRow]:
 def _resolve_turn_messages(
     turns: list[ConversationTurn], turn_index: int
 ) -> tuple[str, str]:
-    """把轮次序号映射回来源消息标识；序号不在范围内时退回第一轮。"""
+    """返回轮次的用户和答案消息标识，未找到序号时使用第一轮。
+
+    参数：
+        turns：非空的完整问答轮次列表。
+        turn_index：抽取结果引用的原始轮次序号。
+    """
     for turn in turns:
         if turn.index == turn_index:
             return turn.user_message_id, turn.answer_message_id
@@ -472,6 +520,12 @@ def _candidate_drafts(
 
     候选的 `candidate_key` 由批次签名与序号决定，因此重复抽取同一批消息只会覆盖同一行；被拒候选
     也写入暂存表并带拒绝原因，保留在库里供人工复核，而不是静默丢弃。
+
+    参数：
+        batch：提供批次标识、签名及会话归属的已认领批次。
+        turns：本批次非空轮次列表，用于追溯来源消息。
+        candidates：通过抽取校验、等待整体去重的有效候选。
+        rejected：抽取时被拒但仍需保留原因供复核的候选。
     """
     drafts: list[staging_repo.CandidateDraft] = []
     for index, candidate in enumerate(candidates):
@@ -525,6 +579,9 @@ def group_candidates(
 
     分组键同时包含规范化问法与答案指纹：同一问法下答案不同会自然落到两个组，正是“答案冲突”
     需要识别出来的情形。分组在**本轮全部候选**上进行，所以跨批次的重复问法会被合并。
+
+    参数：
+        candidates：待统一分组的暂存候选，包含规范化答案指纹和来源标识。
     """
     groups: dict[str, list[staging_repo.StagedCandidate]] = {}
     for candidate in candidates:
@@ -551,6 +608,9 @@ def _pick_category(groups: list[_AnswerGroup]) -> str:
 
     同一问法不同分类通常意味着模型分类不稳定，取多数并保持确定性，避免每次运行得到不同分类而
     产生不同 chunk_key。
+
+    参数：
+        groups：属于同一问法的答案分组，按组内候选数为分类计票。
     """
     counts: dict[str, int] = {}
     for group in groups:
@@ -582,6 +642,15 @@ class _SemanticSimilarity:
         require_embeddings: bool | None = None,
         max_texts: int | None = None,
     ) -> None:
+        """保存比较阈值及可选客户端，向量计算延迟到 prime。
+
+        参数：
+            client：提供 embed_documents 的可选向量客户端，省略时惰性创建。
+            question_threshold：问法余弦相似度阈值；None 使用配置。
+            answer_threshold：答案余弦相似度阈值；None 使用配置。
+            require_embeddings：向量失败时是否必须中止；None 使用配置。
+            max_texts：最多计算向量的去重文本数量；None 使用配置。
+        """
         self._client = client
         self._client_error: Exception | None = None
         self._vectors: dict[str, list[float]] = {}
@@ -599,7 +668,11 @@ class _SemanticSimilarity:
         self.max_texts = mining_settings.max_semantic_questions if max_texts is None else max_texts
 
     def prime(self, texts: list[str]) -> None:
-        """预先批量计算将要比较的文本向量，避免逐对比较时重复调用向量服务。"""
+        """一次性批量缓存文本向量；失败时按配置中止或记录纯文本比较提示。
+
+        参数：
+            texts：之后将参与比较的文本，去重、去空后最多处理 max_texts 条。
+        """
         unique = [text for text in dict.fromkeys(texts) if text]
         if not unique or self._attempted:
             return
@@ -628,7 +701,13 @@ class _SemanticSimilarity:
         return self._client
 
     def equivalent(self, left: str, right: str, *, threshold: float) -> bool:
-        """判断两段文本是否语义等价。"""
+        """先比较原文，再比较缓存向量；向量缺失且文本不同时返回 False。
+
+        参数：
+            left：第一段待比较文本，也是向量缓存键。
+            right：第二段待比较文本，也是向量缓存键。
+            threshold：判为语义等价所需的最低余弦相似度。
+        """
         if left == right:
             return True
         vectors = self._vectors
@@ -648,7 +727,12 @@ def _new_similarity() -> _SemanticSimilarity:
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
-    """计算余弦相似度；任一向量为零向量时返回 0，避免除零。"""
+    """计算向量的余弦相似度；任一向量为零时返回 0。
+
+    参数：
+        left：第一个待比较向量。
+        right：第二个待比较向量，通常与第一个向量来自同一模型。
+    """
     dot = sum(a * b for a, b in zip(left, right))
     left_norm = sum(a * a for a in left) ** 0.5
     right_norm = sum(b * b for b in right) ** 0.5
@@ -662,6 +746,11 @@ def _answers_equivalent(left: str, right: str, similarity: _SemanticSimilarity) 
 
     先用规范化文本比较（快且确定）；文本不同时再用答案阈值做语义比较，覆盖“7 个工作日”与
     “七个工作日”、“12 个月”与“一年”这类同义表述。语义比较不可用时只认文本完全相同。
+
+    参数：
+        left：第一条待比较答案原文。
+        right：第二条待比较答案原文。
+        similarity：提供缓存向量与答案判定阈值的语义比较器。
     """
     if answer_text_equal(left, right):
         return True
@@ -675,13 +764,22 @@ def _answers_equivalent(left: str, right: str, similarity: _SemanticSimilarity) 
 def _answer_groups_equivalent(
     groups: list[_AnswerGroup], similarity: _SemanticSimilarity
 ) -> bool:
-    """判断同一问法下的多个答案分组是否互为同一答案（语义等价即视为同一答案）。"""
+    """以首组答案为参照，判断其余组答案是否全部等价。
+
+    参数：
+        groups：同一问法下的非空答案分组列表。
+        similarity：答案语义判定所用的缓存向量与阈值。
+    """
     reference = groups[0].answer
     return all(_answers_equivalent(reference, group.answer, similarity) for group in groups[1:])
 
 
 def _normalized_answer(answer: str) -> str:
-    """答案的规范化形式，用于语义比较；去掉空白避免排版差异影响向量。"""
+    """去掉答案中的空白，减少排版差异对语义向量的影响。
+
+    参数：
+        answer：需要规范化的答案原文。
+    """
     return "".join(answer.split())
 
 
@@ -694,6 +792,10 @@ def build_dedupe_plan(
     `by_question` 按**本轮全部候选**分组（跨对话、跨批次），所以同一问法在本轮出现多个答案时会被
     识别出来；`existing` 把已有正式知识拆成“问法 + 答案”的条目，既有知识里一条问答知识可能带多个
     真实问法，拆开后才能对每个问法分别判断是否已经入库。
+
+    参数：
+        staged：跨批次等待去重的全部暂存候选。
+        existing：当前已入库的知识块，用其中全部问法与答案建立比较条目。
     """
     by_question: dict[str, list[_AnswerGroup]] = {}
     for group in group_candidates(staged):
@@ -723,6 +825,9 @@ def _semantic_texts(plan: _DedupePlan) -> list[str]:
     语义比较要判定的恰恰是“文本不同但意思相同”的情形，因此不能只挑文本差异明显的子集：同一问法
     下措辞不同的答案要比较，问法不同但同义的候选也要比较。这里把所有文本去重后一次算完向量，避免
     逐对比较时反复调用向量服务。
+
+    参数：
+        plan：包含全部候选分组及已有知识条目的去重计划。
     """
     texts: list[str] = []
     for item in plan.existing:
@@ -756,6 +861,10 @@ def dedupe_candidates(
     与“七个工作日”）。这时取最长的表述作为答案，全部真实问法一起写进 questions。
 
     合并范围是**本轮全部候选**（跨对话、跨批次），不是单个模型批次内部，这正是整体去重的意义。
+
+    参数：
+        plan：本轮全部候选和已有知识的问法索引。
+        similarity：可选语义比较器；省略时按当前配置创建，并在本函数中预计算向量。
     """
     semantic = similarity or _SemanticSimilarity()
     semantic.prime(_semantic_texts(plan))
@@ -766,6 +875,11 @@ def dedupe_candidates(
         groups = plan.by_question[question_key]
 
         def reject_all(reason: str) -> None:
+            """把当前问法分组下全部候选加入拒绝结论，不修改数据库。
+
+            参数：
+                reason：本组候选共同使用的重复或答案冲突原因。
+            """
             for group in groups:
                 for candidate in group.candidates:
                     rejected.append((candidate.id, reason))
@@ -810,6 +924,11 @@ def _related_existing(
 
     问法键完全相同直接命中；否则用问法阈值做语义比较（例如“保修期是多久”与“质保多长时间”）。
     语义比较不可用时只认问法键，因此不会误判。
+
+    参数：
+        plan：包含已有知识条目的完整去重索引。
+        groups：需要查找相同或同义问法的候选答案分组。
+        similarity：提供问法相似度阈值与缓存向量的比较器。
     """
     related: list[_ExistingKnowledge] = []
     for group in groups:
@@ -838,6 +957,10 @@ def _merge_by_semantic_question(
 
     合并按顺序进行且不设传递闭包：相似度是近似的，传递合并可能把“A 像 B、B 像 C、但 A 不像 C”的
     问法串成一条，导致检索语义漂移。这里以每条知识现有的问法集合作为比较基准，宁可少合并也不错并。
+
+    参数：
+        items：已排除已有知识冲突、等待合并的知识项；合并会扩展其中项的来源与代表答案。
+        similarity：问法及答案同义判断使用的语义比较器。
     """
     merged: list[_KnowledgeItem] = []
     for item in items:
@@ -863,7 +986,13 @@ def _merge_by_semantic_question(
 def _question_sets_equivalent(
     left: list[str], right: list[str], similarity: _SemanticSimilarity
 ) -> bool:
-    """判断两组问法是否互为同义：任一对问法语义等价即视为同一问法。"""
+    """任意一对问法的稳定键相同或语义等价时，判定两组问法同义。
+
+    参数：
+        left：第一条知识收集到的真实问法列表。
+        right：第二条知识收集到的真实问法列表。
+        similarity：提供问法阈值和缓存向量的语义比较器。
+    """
     for first in left:
         for second in right:
             if _question_group_key(first) == _question_group_key(second):
@@ -897,8 +1026,19 @@ def run_promotion(
 
     入库复用 `knowledge_repo.upsert_source_chunks`，向量补齐复用 `indexing.vectorize_pending`；
     本模块没有第二套向量化逻辑。
+
+    参数：
+        run_id：本轮任务标识，用于返回入库统计。
+        vectorize：是否在需要时调用共享向量补齐流程；False 使新块保留待向量化状态。
+        similarity：可选的去重语义比较器；省略时按配置创建。
+        on_progress：可选回调，接收入库知识的简短进度说明。
     """
     def report(message: str) -> None:
+        """将本轮入库进度转交给可选回调。
+
+        参数：
+            message：当前已写入知识的简短中文说明。
+        """
         if on_progress is not None:
             on_progress(message)
 
@@ -1019,6 +1159,11 @@ def promote_group(
 
     第二个返回值用于判断是否需要触发向量补齐：内容未变时 `upsert_source_chunks` 保持原状态
     （已向量化的块不会被打回 pending），此时不必调用向量服务，避免空跑。
+
+    参数：
+        questions：同一知识收集到的真实问法，参与来源标识和向量文本。
+        answer：已确认可入库的代表答案，作为权威正文保存。
+        category：知识分类，同时用作章节路径及向量文本的一部分。
     """
     source_id = _source_id_for_questions(questions)
     payload = {
@@ -1054,6 +1199,11 @@ def _chunk_key(source_id: str, questions: list[str], answer: str) -> str:
 
     与 `indexing._chunk_key` 同一规则（来源 + 序号 + 内容哈希），但内容哈希覆盖答案与全部问法：
     问法集合变了就应该是一条新知识（旧块被作废），而不是静默沿用旧 embedding_text。
+
+    参数：
+        source_id：由规范化问法集合决定的稳定来源标识。
+        questions：该知识的全部真实问法，排序后参与内容哈希。
+        answer：该知识的代表答案，与问法一同决定块内容哈希。
     """
     content_digest = content_hash("\n".join([*sorted(questions), answer]))
     return sha256(f"{source_id}\n0\n{content_digest}".encode("utf-8")).hexdigest()
@@ -1070,6 +1220,12 @@ def run_pipeline(
 
     这是定时任务每一轮调用的入口。返回结果里 `skipped_dedupe` 为真表示待处理池仍有批次没抽完
     （达到批次上限、部分批次失败或中断后遗留），去重推迟到下一轮，旧候选继续留在暂存池。
+
+    参数：
+        client：执行对话结构化抽取的模型客户端。
+        vectorize：是否在入库后补齐向量；None 采用挖掘配置。
+        promote：是否执行整体去重入库；False 仅保留抽取暂存结果。
+        on_progress：可选回调，接收抽取和入库阶段的中文进度。
     """
     run_id = staging_repo.generate_run_id()
     extraction = run_extraction(run_id=run_id, client=client, on_progress=on_progress)

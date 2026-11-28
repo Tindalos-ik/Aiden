@@ -1,3 +1,5 @@
+"""在会话边界加载有限历史、恢复已核验退款上下文，并事务保存最终答复及附属结果。"""
+
 from typing import Any
 
 from langchain_core.messages import SystemMessage
@@ -12,9 +14,19 @@ from app.persistence.mysql.chat import finish_assistant_message, recent_messages
 
 
 def make_load_context(evaluation: dict[str, Any] | None) -> StateNode[SupportState, None]:
-    """绑定历史来源；评估模式只读取给定历史，不访问数据库。"""
+    """绑定历史来源，创建会话上下文加载节点。
+
+    参数：
+        evaluation：评估配置；非空时只读取给定 history 和 query，不访问数据库。
+    """
     async def load_context(state: SupportState) -> dict[str, Any]:
-        """加载归属当前用户的有限历史，并在模型 await 前关闭 MySQL Session。"""
+        """加载当前用户会话历史，并仅从相邻上一条助手记录恢复可信退款阶段。
+
+        参数：
+            state：含当前用户、会话及助手占位消息编号的图状态。
+
+        返回系统提示、历史消息和通过字段检查的退款上下文；数据库查询结束即关闭会话。
+        """
         rows = ([*evaluation.get("history", []),
                  {"role": "user", "content": evaluation["query"]}]
                 if evaluation is not None else recent_messages(
@@ -56,9 +68,19 @@ def make_load_context(evaluation: dict[str, Any] | None) -> StateNode[SupportSta
 
 
 def make_save_answer(evaluation: dict[str, Any] | None) -> StateNode[SupportState, None]:
-    """绑定保存边界；评估模式返回答复但不写数据库或提交人工接管。"""
+    """绑定答复保存方式，评估时不写数据库也不提交人工接管。
+
+    参数：
+        evaluation：评估运行配置；非空时返回答复和未提交人工状态。
+    """
     def save_answer(state: SupportState) -> dict[str, Any]:
-        """模型完成工具循环或澄清/兜底后，仅保存 generate 产出的最终回答。"""
+        """保存最终答复、证据和工作流状态，并在同一保存操作中提交人工接管。
+
+        参数：
+            state：生成节点输出及当前用户、会话和助手占位消息编号。
+
+        空答复抛出 RuntimeError；正常模式更新既有助手记录，返回人工状态是否已提交。
+        """
         answer = state["answer"]
         if not answer:
             raise RuntimeError("模型没有生成可显示的回答。")

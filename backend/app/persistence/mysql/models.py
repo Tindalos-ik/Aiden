@@ -1,7 +1,7 @@
 """Aiden 关系型数据的 SQLAlchemy 2.x ORM 模型。
 
-字段和约束与 Alembic 管理的 MySQL 表结构对应。修改模型不会自动改动数据库，
-结构变化必须通过新增迁移完成；所有 MySQL DATETIME 按 UTC 约定存储。
+本文件定义最终 MySQL 表结构，由 scripts.init_database 创建缺少的表。
+修改模型不会自动改变已有表；所有 MySQL DATETIME 按 UTC 约定存储。
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def utc_now_naive() -> datetime:
 class Base(DeclarativeBase):
     """所有 ORM 实体共用的声明式基类和约束命名规则。
 
-    统一命名能让 Alembic 生成稳定的迁移名称，也便于后续定位数据库报错。
+    统一命名使表、索引和约束名称保持稳定，便于定位数据库报错。
     """
 
     metadata = MetaData(
@@ -733,7 +733,7 @@ class ConversationMiningBatch(UUIDPrimaryKey, TimestampMixin, Base):
     * `pending`：窗口已确定，尚未调用模型抽取；
     * `extracting`：本次运行已认领该窗口，正在调用模型；
     * `extracted`：抽取完成、候选已写入暂存表，等待整体去重；
-    * `ready`：所属运行的全部批次都已抽取完成，可以开始整体去重；
+    * `ready`：已抽取批次进入待入库结论阶段，候选参与跨运行的整体去重；
     * `promoted`：本批次参与的去重与入库已完成，窗口内的知识已写入 knowledge_chunks；
     * `superseded`：窗口被更细的新批次取代，不再处理；
     * `skipped`：窗口已处置但没产生知识（候选全是重复或冲突，或单轮问答超过模型可读长度）。
@@ -741,9 +741,9 @@ class ConversationMiningBatch(UUIDPrimaryKey, TimestampMixin, Base):
       不同结果，因此计入已处理窗口并让续跑锚点前进，避免每次运行都重复抽取同一段历史；
     * `failed`：调用模型或校验失败，保留错误信息，可重跑从该批次继续。
 
-    `run_id` 把同一次任务运行抽取出的批次串在一起，整体去重的作用域是同一 `run_id` 的全部
-    候选，而不是单个模型批次内部；`claimed_by` 记录认领该批次的运行，任务并发运行时靠“短事务
-    内 SELECT ... FOR UPDATE SKIP LOCKED + 立刻置为 extracting”保证同一窗口不会被处理两次。
+    `run_id` 用于追溯同一次运行认领过的批次，不限制整体去重范围：读取待去重候选时会合并
+    所有 extracted、ready 批次的 staged 候选，包括旧运行遗留数据。`claimed_by` 记录认领者，
+    认领事务用 SELECT ... FOR UPDATE SKIP LOCKED 后立即置为 extracting，避免同一窗口被重复认领。
     """
 
     __tablename__ = "conversation_mining_batches"

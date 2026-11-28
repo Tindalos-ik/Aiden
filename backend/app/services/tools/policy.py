@@ -41,7 +41,13 @@ _TOPICS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 def _matching_topics(question: str) -> tuple[str, ...]:
-    """把自然语言问法映射为有限的政策主题词，去重并保持稳定顺序。"""
+    """把自然语言问法映射为有限政策主题词，去重并保持稳定顺序。
+
+    参数：
+        question：待按固定别名表匹配的政策问题。
+
+    未识别到主题时返回空元组，不查询无关政策。
+    """
     normalized = question.casefold()
     return tuple(
         dict.fromkeys(
@@ -54,12 +60,20 @@ def _matching_topics(question: str) -> tuple[str, ...]:
 
 
 def _iso_utc(value: datetime | None) -> str | None:
-    """MySQL DATETIME 按项目约定存 UTC；输出时显式标注时区。"""
+    """将按 UTC 保存的 MySQL 时间显式标注时区。
+
+    参数：
+        value：政策生效或失效时间，允许为空。
+    """
     return f"{value.isoformat()}Z" if value is not None else None
 
 
 def _json_result(data: dict[str, Any]) -> str:
-    """只返回稳定的 JSON 契约，不泄露 ORM 对象或数据库异常。"""
+    """只返回稳定的 JSON 契约，不泄露 ORM 对象或数据库异常。
+
+    参数：
+        data：筛选后的政策查询结果字典。
+    """
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -69,6 +83,9 @@ def query_policy(question: str) -> str:
 
     返回最多五条政策的主题键、名称、版本、正文和 UTC 生效区间；无相关政策时
     返回空列表。仅独立定义工具，不自动加入 Agent 图的可调用工具列表。
+
+    参数：
+        question：用户政策问题，去除首尾空白后须非空且不超过五百字符。
     """
     normalized_question = question.strip()
     if not normalized_question:

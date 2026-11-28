@@ -1,4 +1,4 @@
-"""结构检查 topic synthetic pending-review dataset; never trains or calls a model."""
+"""检查待人工审核的合成主题数据集结构、来源、去重与覆盖率，输出报告；不训练或调用模型。"""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,12 @@ from app.services.topic_classification.data import (
 )
 from app.services.topic_classification.taxonomy import LABEL_IDS, TAXONOMY_VERSION, validate_labels
 def secret_field_paths(value, prefix=""):
+    """递归产出疑似包含凭据或服务地址的字段路径，用于筛查原始批次。
+
+    参数：
+        value：待遍历的 JSON 对象、数组或标量。
+        prefix：当前节点的路径前缀，递归时包含字典键或数组下标。
+    """
     if isinstance(value, dict):
         for key, child in value.items():
             path = f"{prefix}.{key}" if prefix else str(key)
@@ -34,14 +40,32 @@ PLACEHOLDERS = re.compile(r"(?:TODO|待填写|待补充|请输入.*答案|在此
 
 
 def load_json(path: Path):
+    """读取并解析 UTF-8 JSON 文件，读取或解析失败由调用方处理。
+
+    参数：
+        path：待读取的 JSON 文件路径。
+    """
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def sha256_file(path: Path) -> str:
+    """计算文件原始字节的 SHA-256 十六进制摘要。
+
+    参数：
+        path：需要与清单核对内容的文件路径。
+    """
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def check_dataset(root: Path) -> tuple[dict, dict]:
+    """核对数据、溯源、冻结切分和文件摘要，返回质量报告与统计二元组。
+
+    参数：
+        root：包含数据集、原始批次、溯源及各类清单的目录。
+
+    记录结构错误和自动筛查风险，穷举跨集合词面近重复，并确认原有人工审核限制。
+    自动检查不代表人工语义或隐私审核；缺失文件等未捕获错误直接向外传播。
+    """
     findings = []
     errors = []
     dataset = load_json(root / "dataset.json")
@@ -350,6 +374,10 @@ def check_dataset(root: Path) -> tuple[dict, dict]:
 
 
 def main() -> int:
+    """解析数据集与报告目录，独占写入两份 JSON 报告并打印摘要。
+
+    检查通过返回 0，存在质量错误返回 1；报告已存在时由参数解析器拒绝覆盖。
+    """
     parser = argparse.ArgumentParser(description="检查 pending-human-review synthetic topic dataset; 不训练、不调用模型。")
     parser.add_argument("--dataset-dir", required=True, type=Path)
     parser.add_argument("--report-dir", type=Path, help="报告输出目录；默认数据集目录，所有文件均拒绝覆盖。")

@@ -1,3 +1,5 @@
+"""创建 FastAPI 应用、注册业务路由，并在关闭时清理本进程启动的向量服务。"""
+
 from fastapi import FastAPI
 
 from app.api.routes.auth import router as auth_router
@@ -11,7 +13,7 @@ from app.api.routes.service_workflow import user_router as service_router, staff
 from app.services.rag.admin_console import stop_owned_embedding_on_shutdown
 
 
-# 应用导入阶段只注册路由；不连接 MySQL、不建表。表结构须先由 Alembic 升级。
+# 应用导入阶段只注册路由；不连接 MySQL、不建表。启动前执行 scripts.init_database。
 app = FastAPI(title="Aiden local support API", version="0.1.0")
 app.include_router(auth_router)
 app.include_router(conversations_router)

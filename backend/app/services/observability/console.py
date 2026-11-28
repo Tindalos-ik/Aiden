@@ -20,10 +20,16 @@ logger = logging.getLogger(__name__)
 
 
 def now() -> str:
+    """返回当前 UTC 查询时间的 ISO 格式字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def timestamp(value: Any) -> str | None:
+    """解析带时区时间并转换为 UTC，非法值或无时区时间返回 None。
+
+    参数：
+        value：上游提供的时间表示，通常为 ISO 字符串。
+    """
     try:
         dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
         return dt.astimezone(timezone.utc).isoformat() if dt.tzinfo else None
@@ -32,15 +38,30 @@ def timestamp(value: Any) -> str | None:
 
 
 def number(value: Any) -> float | None:
+    """接受有限非负数并转换为浮点数，拒绝布尔值及其他非法值。
+
+    参数：
+        value：待验证的用量、金额或其他数值字段。
+    """
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
 
 
 def metadata(row: dict) -> dict:
+    """取得字典类型元数据，缺失或类型不符时返回空字典。
+
+    参数：
+        row：上游观测记录。
+    """
     value = row.get('metadata')
     return value if isinstance(value, dict) else {}
 
 
 def bucket(row: dict) -> str:
+    """将生成记录归入共享意图识别、封闭业务意图或未归属用途。
+
+    参数：
+        row：包含名称及受控成本归属元数据的观测记录。
+    """
     meta = metadata(row)
     name = row.get('name', '')
     if name == 'cost_bucket_intent_classification' or meta.get('cost_bucket') == 'intent_classification':
@@ -50,12 +71,30 @@ def bucket(row: dict) -> str:
 
 
 def generations(rows: list[dict]) -> list[dict]:
+    """筛选模型生成记录，避免把父级步骤重复计入用量与成本。
+
+    参数：
+        rows：本次读取或筛选后的观测记录列表。
+    """
     return [r for r in rows if r.get('type') == 'GENERATION']
 
 
 def tokens(rows: list[dict]) -> dict:
+    """仅汇总来源已核验的供应商原始用量，并逐字段报告缺失覆盖。
+
+    参数：
+        rows：待汇总记录，仅 GENERATION 记录参与计数。
+
+    全部缺失的字段保持 None，不从其他字段估算或相加补齐。
+    """
     rows = generations(rows)
     def provider(row: dict, key: str) -> float | None:
+        """提取单条记录中有明确供应商来源的用量字段。
+
+        参数：
+            row：待读取供应商用量的生成记录。
+            key：需要读取的 input、output 或 total 字段名。
+        """
         recorded = metadata(row).get('aiden_provider_usage')
         return number(recorded.get(key)) if metadata(row).get('aiden_usage_source') == 'provider' and isinstance(recorded, dict) else None
     values = {key: [provider(r, key) for r in rows] for key in ['input', 'output', 'total']}
@@ -69,13 +108,22 @@ def tokens(rows: list[dict]) -> dict:
 
 
 def resolved_cost(row: dict) -> float | None:
-    """v2 usage 字段组：优先明细 total，否则采用同 observation 的文档总额。"""
+    """优先取 v2 成本明细总额，否则采用同一观测的文档总额。
+
+    参数：
+        row：包含 costDetails 或 totalCost 的生成记录。
+    """
     details = row.get('costDetails') if isinstance(row.get('costDetails'), dict) else {}
     value = number(details.get('total'))
     return value if value is not None else number(row.get('totalCost'))
 
 
 def cost_currency(row: dict) -> str:
+    """确定成本币种；文档总额按 USD 解释，不换汇。
+
+    参数：
+        row：提供成本明细及可选币种声明的观测记录。
+    """
     details = row.get('costDetails') if isinstance(row.get('costDetails'), dict) else {}
     if number(details.get('total')) is None and number(row.get('totalCost')) is not None:
         return 'USD'  # v2 totalCost 明确为 USD，不按无关币种字段换标签或换汇。
@@ -84,6 +132,13 @@ def cost_currency(row: dict) -> str:
 
 
 def costs(rows: list[dict]) -> list[dict]:
+    """按币种汇总唯一生成记录的已知总额，并标明金额记录完整程度。
+
+    参数：
+        rows：待统计记录，仅生成记录参与成本汇总。
+
+    不重复叠加分项，平台金额不等同于供应商账单。
+    """
     rows = generations(rows)
     groups: dict[str, list[float]] = {}
     totals: dict[str, int] = {}
@@ -106,6 +161,11 @@ def costs(rows: list[dict]) -> list[dict]:
 
 
 def duration(row: dict) -> float | None:
+    """计算记录起止时间间隔的毫秒数，缺失或负间隔返回 None。
+
+    参数：
+        row：包含 startTime 和 endTime 的观测记录。
+    """
     start, end = timestamp(row.get('startTime')), timestamp(row.get('endTime'))
     if start and end:
         value = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() * 1000
@@ -114,8 +174,18 @@ def duration(row: dict) -> float | None:
 
 
 def durations(rows: list[dict]) -> dict:
+    """汇总有效耗时的样本数、均值及线性插值百分位。
+
+    参数：
+        rows：待计算耗时分布的根记录或观测记录。
+    """
     vals = sorted(v for r in rows if (v := duration(r)) is not None)
     def percentile(p: float) -> float | None:
+        """在已排序的有效耗时上计算线性插值百分位。
+
+        参数：
+            p：百分位比例，本函数用于中位数及百分之九十五分位。
+        """
         if not vals:
             return None
         pos = (len(vals) - 1) * p
@@ -125,13 +195,22 @@ def durations(rows: list[dict]) -> dict:
 
 
 def status(row: dict) -> str:
+    """按错误等级及受控根完成标志确定 error、success 或 unknown 状态。
+
+    参数：
+        row：待判断状态的观测记录，成功还需有效结束时间。
+    """
     if row.get('level') == 'ERROR':
         return 'error'
     return 'success' if metadata(row).get('aiden_completion') == 'success' and timestamp(row.get('endTime')) else 'unknown'
 
 
 def root_rows(rows: list[dict]) -> list[dict]:
-    """优先真实 LangChain 图根，排除上游同名 trace 包装根的重复统计。"""
+    """优先选取真实 LangChain 图根，排除同名 trace 包装根的重复统计。
+
+    参数：
+        rows：同一请求链路中的全部已读观测记录。
+    """
     graph_roots = [r for r in rows if r.get('name') == 'aiden_support'
                    and (metadata(r).get('is_langchain_root') is True or r.get('isRootObservation') is True or not r.get('parentObservationId'))]
     wrappers = {r.get('parentObservationId') for r in graph_roots if metadata(r).get('is_langchain_root') is True}
@@ -141,11 +220,21 @@ def root_rows(rows: list[dict]) -> list[dict]:
 
 
 def is_online(rows: list[dict]) -> bool:
+    """要求根记录明确为在线来源，并排除任一记录中的评估环境标记。
+
+    参数：
+        rows：同一链路的已读记录，含根来源及可能的评估标识。
+    """
     roots = root_rows(rows)
     return bool(roots) and any(metadata(r).get('aiden_source') == 'online' for r in roots) and not any(metadata(r).get('aiden_source') == 'evaluation' or str(metadata(r).get('conversation_id', '')).startswith(('eval-', 'eval_')) or str(r.get('sessionId') or '').startswith('eval') or str(r.get('userId') or '').startswith('eval') or r.get('environment') in {'evaluation', 'eval'} for r in rows)
 
 
 def intents(rows: list[dict]) -> list[str]:
+    """从真实根的受控识别结果中提取并排序封闭意图集合。
+
+    参数：
+        rows：同一请求链路的观测记录。
+    """
     result: set[str] = set()
     for row in root_rows(rows):
         for item in metadata(row).get('recognized_intents', []) if isinstance(metadata(row).get('recognized_intents'), list) else []:
@@ -155,6 +244,12 @@ def intents(rows: list[dict]) -> list[str]:
 
 
 def association(rows: list[dict], key: str) -> str | None:
+    """优先从根提取受限字符组成的关联标识，未找到时返回 None。
+
+    参数：
+        rows：同一链路的观测记录。
+        key：待查找的受控元数据键，如会话或助手消息标识。
+    """
     for row in root_rows(rows) + rows:
         value = metadata(row).get(key)
         if isinstance(value, str) and 0 < len(value) <= 100 and all(c.isalnum() or c in '-_' for c in value):
@@ -163,12 +258,34 @@ def association(rows: list[dict], key: str) -> str | None:
 
 
 def trace_summary(trace_id: str, rows: list[dict]) -> dict:
+    """构造不含输入输出正文的链路摘要，保留真实根状态及已知用量。
+
+    参数：
+        trace_id：上游链路标识。
+        rows：属于该链路的已读观测记录。
+    """
     roots = root_rows(rows)
     root = min(roots, key=lambda r: timestamp(r.get('startTime')) or '') if roots else {}
     return {'id': trace_id, 'start_at': timestamp(root.get('startTime')) or min((timestamp(r.get('startTime')) for r in rows if timestamp(r.get('startTime'))), default=None), 'name': root.get('name') if root.get('name') in SAFE_NAMES else '未记录根节点', 'source': 'aiden_support' if is_online(rows) else 'other', 'source_detail': 'online' if is_online(rows) else 'evaluation' if any(metadata(r).get('aiden_source') == 'evaluation' for r in rows) else 'unrecorded', 'intents': intents(rows), 'intents_recorded': any(isinstance(metadata(r).get('recognized_intents'), list) for r in roots), 'models': sorted({str(r['model'])[:200] for r in generations(rows) if r.get('model')}), 'status': status(root), 'duration_ms': duration(root), 'tokens': tokens(rows), 'costs': costs(rows), 'conversation_id': association(rows, 'conversation_id'), 'message_id': association(rows, 'assistant_message_id'), 'external_url': None}
 
 
 def envelope(state: str, *, rows: list[dict] | None = None, limit: int = 5000, truncated: bool = False, start: datetime | None = None, end: datetime | None = None, source: str = 'aiden_support', data: Any = None, matched: int = 0, matched_rows: list[dict] | None = None, source_matched: int = 0, excluded_by_source: int = 0) -> dict:
+    """包装安全响应，明确读取范围、截断、来源匹配及空结果原因。
+
+    参数：
+        state：服务配置、读取成功或上游失败的固定状态。
+        rows：本次实际读取的全部记录。
+        limit：本次读取的观测数量上限。
+        truncated：是否达到上限或分页尚未完整结束。
+        start：查询时间起点。
+        end：查询时间终点。
+        source：本次选择的来源范围。
+        data：已经按白名单构造的公开业务结果。
+        matched：最终匹配的链路数量。
+        matched_rows：最终匹配链路内的记录，用于覆盖及最新时间统计。
+        source_matched：通过来源筛选的链路数量。
+        excluded_by_source：因来源不匹配被排除的链路数量。
+    """
     rows = rows or []
     visible = matched_rows if matched_rows is not None else []
     messages = {'unconfigured': '观测服务未配置', 'configured_unverified': '已配置，尚未验证能否读取',
@@ -197,7 +314,16 @@ def envelope(state: str, *, rows: list[dict] | None = None, limit: int = 5000, t
 
 
 def read_rows(*, limit: int, start: datetime | None = None, end: datetime | None = None, trace_id: str | None = None) -> tuple[list[dict], bool, str | None]:
-    """只读目标 v2，完整游标分页去重；失败不返回半批次或敏感异常。"""
+    """只读 Langfuse v2 并按完整游标分页去重，失败时不返回半批或敏感异常。
+
+    参数：
+        limit：最多返回的唯一观测记录数，额外读取用于识别截断。
+        start：观测开始时间筛选起点。
+        end：观测开始时间筛选终点。
+        trace_id：可选的精确链路标识。
+
+    返回记录、截断标志及可空安全错误码；循环游标标记为截断。
+    """
     if not settings.langfuse_enabled:
         return [], False, 'unconfigured'
     params: dict[str, Any] = {'limit': min(limit + 1, 1000), 'fields': FIELDS, 'expandMetadata': 'recognized_intents,conversation_id,assistant_message_id,aiden_source,aiden_completion,aiden_usage_source,aiden_provider_usage'}
@@ -254,10 +380,19 @@ def read_rows(*, limit: int, start: datetime | None = None, end: datetime | None
 
 
 def observation_summary(row: dict) -> dict:
-    """仅投影允许展示的结构字段；记录 usage 细项不冒充 provider 来源。"""
+    """只投影允许展示的观测结构字段，不把平台记录分项冒充供应商来源。
+
+    参数：
+        row：待转换为安全公开详情的上游观测记录。
+    """
     detail_keys = {'input', 'output', 'total', 'input_cached', 'input_cache_read',
                    'input_cache_creation', 'output_reasoning'}
     def details(field: str) -> dict | None:
+        """提取指定分项中的白名单有限非负数，无有效字段时返回 None。
+
+        参数：
+            field：当前观测中的用量或成本分项字段名。
+        """
         raw = row.get(field)
         return {k: v for k, v in raw.items() if k in detail_keys and number(v) is not None} or None if isinstance(raw, dict) else None
     return {
@@ -275,9 +410,19 @@ def observation_summary(row: dict) -> dict:
 
 
 def data_quality(rows: list[dict]) -> dict:
+    """统计生成记录中供应商已核验、未记录、未核验及成本缺失情况。
+
+    参数：
+        rows：最终匹配范围内的观测记录。
+    """
     calls = generations(rows)
     verified = tokens(calls)['known_generations']
     def recorded(row: dict) -> bool:
+        """检查生成记录是否保存过至少一个有效用量字段，不证明其来源。
+
+        参数：
+            row：需要判断用量记录完整性的生成记录。
+        """
         for raw in (row.get('usageDetails'), metadata(row).get('aiden_provider_usage')):
             if isinstance(raw, dict) and any(number(raw.get(key)) is not None for key in ('input', 'output', 'total')):
                 return True
@@ -291,6 +436,13 @@ def data_quality(rows: list[dict]) -> dict:
 
 
 def insights(selected: list[tuple[dict, list[dict]]], rows: list[dict], truncated: bool) -> dict:
+    """生成基于当前记录的用量事实，并明确截断和嵌套耗时解释限制。
+
+    参数：
+        selected：最终选中的链路摘要及各自记录列表。
+        rows：这些链路包含的观测记录。
+        truncated：读取是否不完整，决定是否提示统计仅代表已读部分。
+    """
     quality = data_quality(rows)
     processing_count = sum(len(root_rows(group)) for _, group in selected)
     facts = [f'当前筛选匹配 {len(selected)} 组请求记录，可确认 {processing_count} 次处理，包含 {quality["generations"]} 次模型调用。',
@@ -320,6 +472,12 @@ def insights(selected: list[tuple[dict, list[dict]]], rows: list[dict], truncate
 
 
 def slow_items(selected: list[tuple[dict, list[dict]]], rows: list[dict]) -> dict:
+    """分别列出耗时最高的五个请求和非容器步骤，不将嵌套步骤耗时相加。
+
+    参数：
+        selected：匹配请求的安全摘要与原始记录分组。
+        rows：用于挑选步骤的匹配观测记录。
+    """
     requests = [summary for summary, _ in selected if summary['duration_ms'] is not None]
     requests.sort(key=lambda item: (-item['duration_ms'], item['id']))
     roots = [root for _, group in selected for root in root_rows(group)]
@@ -338,7 +496,25 @@ def slow_items(selected: list[tuple[dict, list[dict]]], rows: list[dict]) -> dic
 
 
 def query(*, kind: str, limit: int, start: datetime | None = None, end: datetime | None = None, source: str = 'aiden_support', model: str | None = None, intent: str | None = None, root_status: str | None = None, conversation_id: str | None = None, message_id: str | None = None, trace_id: str | None = None, page: int = 1, page_size: int = 20) -> dict:
-    """先选整条真实请求再统计；保留共享分类与真实父子结构。"""
+    """先按完整链路筛选，再构造列表、详情或汇总，保留共享分类和真实父子关系。
+
+    参数：
+        kind：结果类型，traces 为列表、detail 为单条详情，其余进入汇总。
+        limit：上游最多读取的观测记录数。
+        start：观测开始时间筛选起点。
+        end：观测开始时间筛选终点。
+        source：链路来源过滤，all 表示不限制来源。
+        model：可选模型名称过滤，保留包含该模型的完整链路。
+        intent：可选意图或用途过滤。
+        root_status：可选根状态过滤。
+        conversation_id：可选站内会话关联标识过滤。
+        message_id：可选助手消息关联标识过滤。
+        trace_id：可选上游链路标识，直接传入读取接口。
+        page：链路列表页码，从一开始。
+        page_size：链路列表每页条数。
+
+    返回含读取覆盖及安全结果的统一响应，不返回输入、输出或任意元数据。
+    """
     rows, truncated, error = read_rows(limit=limit, start=start, end=end, trace_id=trace_id)
     args = dict(rows=rows, limit=limit, truncated=truncated, start=start, end=end, source=source)
     if error:
@@ -396,6 +572,11 @@ def query(*, kind: str, limit: int, start: datetime | None = None, end: datetime
             if root and timestamp(root[0].get('startTime')):
                 by_day[timestamp(root[0]['startTime'])[:10]].extend(obs)
         def breakdown(key: str) -> list[dict]:
+            """按用途或模型分组生成调用数、已核验用量及平台成本统计。
+
+            参数：
+                key：bucket 表示用途维度，其余取模型维度，并作为输出字段名。
+            """
             groups: dict[str, list[dict]] = defaultdict(list)
             for r in generations(observations):
                 groups[bucket(r) if key == 'bucket' else str(r.get('model') or 'unknown')[:200]].append(r)

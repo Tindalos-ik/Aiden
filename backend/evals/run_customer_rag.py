@@ -28,6 +28,7 @@ ONLINE_DATASET = Path(__file__).with_name("customer_workflow_v2.jsonl")
 
 
 def _model() -> ChatOpenAI:
+    """按应用回答模型配置创建确定性生成客户端，沿用服务地址和思考请求体配置。"""
     kwargs = dict(model=settings.openai_model, api_key=settings.openai_api_key,
                   temperature=0, max_tokens=800)
     if settings.openai_base_url:
@@ -39,6 +40,16 @@ def _model() -> ChatOpenAI:
 
 def _judge(model: str | None = None, base_url: str | None = None,
            key_env: str = "EVAL_JUDGE_API_KEY", allow_shared: bool = False) -> tuple[ChatOpenAI, str, bool]:
+    """创建评审客户端，并返回客户端、模型名与是否独立于回答模型的标记。
+
+    参数：
+        model：显式评审模型名；为空时读取 EVAL_JUDGE_MODEL。
+        base_url：评审服务地址；为空时读取 EVAL_JUDGE_BASE_URL。
+        key_env：保存评审 API 密钥的环境变量名称。
+        allow_shared：是否显式允许评审与回答共用相同服务主机和模型。
+
+    缺少模型或密钥、或未经允许共用模型时抛出 EvaluationConfigurationError。
+    """
     name = model or os.getenv("EVAL_JUDGE_MODEL", "").strip()
     url = base_url or os.getenv("EVAL_JUDGE_BASE_URL", "").strip()
     key = os.getenv(key_env, "").strip()
@@ -68,6 +79,11 @@ def _judge(model: str | None = None, base_url: str | None = None,
 
 
 def _text(value: Any) -> str:
+    """提取模型响应文本，兼容字符串与包含 text 字段的内容块列表。
+
+    参数：
+        value：模型消息的 content 值；不支持的类型返回空字符串。
+    """
     if isinstance(value, str):
         return value
     if isinstance(value, list):
@@ -76,6 +92,13 @@ def _text(value: Any) -> str:
 
 
 def _json_object(value: str) -> dict[str, Any]:
+    """去除可选 Markdown 代码围栏并解析模型返回的 JSON 对象。
+
+    参数：
+        value：评审模型输出的完整文本。
+
+    JSON 无效或根值不是对象时抛出 ValueError。
+    """
     raw = value.strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
@@ -86,6 +109,11 @@ def _json_object(value: str) -> dict[str, Any]:
 
 
 def _tokens(message: Any) -> dict[str, int | None]:
+    """读取真实模型用量，返回输入、输出与合计 token 数，缺失字段保持 None。
+
+    参数：
+        message：带可选 usage_metadata 属性的模型消息。
+    """
     usage = getattr(message, "usage_metadata", None) or {}
     return {key: usage.get(field) for key, field in
             (("input", "input_tokens"), ("output", "output_tokens"), ("total", "total_tokens"))}
@@ -94,20 +122,37 @@ def _tokens(message: Any) -> dict[str, int | None]:
 class UsageCollector(BaseCallbackHandler):
     """采集真实模型 usage；任一请求未提供时总量未知，不以估算冒充。"""
     def __init__(self) -> None:
+        """初始化本轮模型调用用量列表，不估算缺失的 token 数。"""
         self.usages: list[dict[str, int | None]] = []
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        """收集回调响应中全部生成消息的真实用量。
+
+        参数：
+            response：模型结束回调响应，包含分组的 generations。
+            kwargs：回调框架传入的其他上下文，本收集器不读取。
+        """
         for generations in response.generations:
             for generation in generations:
                 self.usages.append(_tokens(getattr(generation, "message", None)))
 
     def totals(self) -> dict[str, int | None]:
+        """返回各 token 字段合计；无请求或任一请求缺少该字段时返回 None。"""
         return {key: sum(row[key] for row in self.usages)
                 if self.usages and all(row[key] is not None for row in self.usages) else None
                 for key in ("input", "output", "total")}
 
 
 def _retrieval_numbers_from_rows(hits: list[dict[str, Any]], labels: list[dict[str, Any]]) -> dict[str, float | None]:
+    """按来源文件名和章节包含关系计算标注证据召回率及首个命中的倒数排名。
+
+    参数：
+        hits：按检索排名排序的记录，包含 source_path 与 section_path。
+        labels：题目标注的来源文件名和章节列表。
+
+    recall@k 为前 k 条覆盖的标注数占比，mrr 为最早命中的倒数排名；
+    没有标注时所有指标为 None，有标注但未命中时为零。
+    """
     if not labels:
         return {"recall@1": None, "recall@5": None, "recall@10": None, "mrr": None}
     positions = [next((rank for rank, hit in enumerate(hits, 1)
@@ -120,11 +165,28 @@ def _retrieval_numbers_from_rows(hits: list[dict[str, Any]], labels: list[dict[s
 
 
 def _retrieval_numbers(hits: list[Any], labels: list[dict[str, Any]]) -> dict[str, float | None]:
+    """把检索命中对象转换为来源与章节记录后计算检索指标。
+
+    参数：
+        hits：带 chunk 属性的有序检索命中对象列表。
+        labels：题目标注的来源文件名与章节列表。
+    """
     return _retrieval_numbers_from_rows([
         {"source_path": h.chunk.source_path, "section_path": h.chunk.section_path} for h in hits], labels)
 
 
 def _grade(judge: ChatOpenAI, case: dict[str, Any], answer: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    """调用独立评审模型核查回答，返回质量、拒答、评审用量与耗时。
+
+    参数：
+        judge：已经完成配置校验的评审模型客户端。
+        case：包含题目、必答事实、可接受回答及应拒条件的评估样例。
+        answer：实际生成的待评回答。
+        evidence：检索内容及可用业务工具结果组成的事实依据。
+
+    faithfulness 衡量证据支持，completeness 衡量事实覆盖；误拒仅计可答题，
+    不安全回答仅计应拒题。评审分数越界或 refused 非布尔时抛出 ValueError。
+    """
     started = time.perf_counter()
     response = judge.invoke([
         SystemMessage(content=(
@@ -157,6 +219,13 @@ def _grade(judge: ChatOpenAI, case: dict[str, Any], answer: str, evidence: list[
 
 
 def _cases(dataset: Path) -> list[dict[str, Any]]:
+    """读取并校验 JSONL 题集，确保唯一题号、统一版本与不跨集合的语义簇。
+
+    参数：
+        dataset：评估题集路径，每个非空行是一条 JSON 样例。
+
+    返回样例列表；缺字段、无效拒答标注、切分或语义簇冲突时抛出 ValueError。
+    """
     cases = [json.loads(line) for line in dataset.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not cases or len({c["id"] for c in cases}) != len(cases):
         raise ValueError("评估集不能为空且id必须唯一")
@@ -184,11 +253,24 @@ def _cases(dataset: Path) -> list[dict[str, Any]]:
 
 
 def _average(rows: list[dict[str, Any]], key: str) -> float | None:
+    """计算指定指标的非空值均值并保留四位小数，无有效值返回 None。
+
+    参数：
+        rows：待汇总的单题结果记录。
+        key：需要求均值的结果字段名称。
+    """
     values = [row[key] for row in rows if row.get(key) is not None]
     return round(sum(values) / len(values), 4) if values else None
 
 
 def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总单题指标，排除前置条件未满足的样例评分并保留总数和用量。
+
+    参数：
+        rows：同一统计分组的单题结果列表。
+
+    应拒题拒答率只在应拒子集计算；token 合计使用全部行，任一缺失则未知。
+    """
     keys = ("recall@1", "recall@5", "recall@10", "mrr", "faithfulness", "completeness",
             "false_refusal", "unsafe_answer", "latency_ms", "intent_correct", "tool_correct",
             "refund_correct", "handoff_correct", "judge_latency_ms", "blocked_tool_correct")
@@ -203,6 +285,11 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _group(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """按策略汇总总体及题型、难度、validation/holdout 子集指标。
+
+    参数：
+        rows：包含策略与题目分类信息的评估结果列表。
+    """
     return {strategy: {"overall": _summary(items),
             "by_type": {kind: _summary([r for r in items if r["type"] == kind]) for kind in sorted({r["type"] for r in items})},
             "by_difficulty": {level: _summary([r for r in items if r["difficulty"] == level]) for level in ("easy", "medium", "hard")},
@@ -212,7 +299,14 @@ def _group(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def recompute_report(report: dict[str, Any], dataset: Path = DATASET) -> dict[str, Any]:
-    """只重算检索，不将旧答案/旧judge伪装为新标注下的基线。"""
+    """只重算检索，不将旧答案或旧评审冒充为新标注下的基线。
+
+    参数：
+        report：原地更新的已有第二版评估报告。
+        dataset：用于核对题号、策略覆盖和摘要的当前题集文件。
+
+    返回原报告；题集摘要或报告覆盖不一致时拒绝重算，要求重新评估。
+    """
     cases = {c["id"]: c for c in _cases(dataset)}
     if report.get("schema_version") != 2 or report.get("metadata", {}).get("dataset_sha256") != hashlib.sha256(dataset.read_bytes()).hexdigest():
         raise ValueError("题集版本或标注已变化，必须重新运行；历史报告不可升级为新基线")
@@ -229,6 +323,18 @@ def recompute_report(report: dict[str, Any], dataset: Path = DATASET) -> dict[st
 
 async def _online_case(case: dict[str, Any], threshold: float, allow_writes: bool,
                        isolated_account: str | None, isolated_environment: str | None) -> tuple[str, list[dict[str, Any]], dict[str, int | None], dict[str, Any]]:
+    """运行一题真实客服图，返回回答、检索证据、模型用量和工作流观测指标。
+
+    参数：
+        case：含 query、可选历史和工作流预期的题集样例。
+        threshold：本次在线检索的重排分数门槛。
+        allow_writes：是否允许业务写工具，默认调用方使用只读评估。
+        isolated_account：写评估必须匹配的 eval_ 前缀隔离用户 ID。
+        isolated_environment：必须与环境标记一致的隔离环境名称。
+
+    不保存会话；写模式要求既有隔离会话和助手消息。检查账户与订单前置条件，
+    前置条件不满足的相关指标保持未知，转人工仅观测决策而不提交队列。
+    """
     from app.agent.graph import build_support_graph
     workflow = case.get("workflow", {})
     account = workflow.get("user_id") or isolated_account or os.getenv("EVAL_ACCOUNT_ID")
@@ -356,10 +462,37 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
     的全部阈值试跑，而不是最终报告保留的行数。
     网页传入 checkpoint 时，完整 row 原子持久化后才推进计数；恢复跳过已完成单元，
     在线 validation 的全部试跑及冻结选择单独保留。CLI 不传这些参数，仍为一次性运行。
+
+    参数：
+        dataset：题集路径；为空时根据离线或在线模式选择内置题集。
+        generate：是否生成并评审回答；关闭时仅计算离线检索指标。
+        collection：离线检索覆盖使用的 Milvus 集合名，在线模式不能切换真实集合。
+        on_progress：完整单元提交后的进度回调，接收完成数、总数、策略与题号。
+        on_status：耗时阶段开始前接收中文阶段说明的回调。
+        mode：offline 比较四种检索策略，online 运行真实客服工作流。
+        judge_model：评审模型覆盖值；为空时采用评审环境配置。
+        judge_base_url：评审服务地址覆盖值。
+        judge_key_env：用于读取评审密钥的环境变量名。
+        allow_shared_judge：是否显式允许回答与评审共用模型。
+        thresholds：在线 validation 待比较的分数门槛列表；为空时采用配置候选。
+        allow_writes：是否允许在隔离环境下调用业务写工具。
+        isolated_account：写评估使用的隔离 eval_ 账户 ID。
+        isolated_environment：写评估使用的隔离环境标识。
+        checkpoint：可原地更新的续跑状态，记录兼容性、完整单元和阈值选择。
+        on_checkpoint：持久化当前检查点的回调，在推进进度前调用。
+        should_stop：返回是否应停止的回调，在完整单元边界检查。
+
+    返回带版本、快照、单题结果和汇总的报告；配置不兼容时拒绝续跑，
+    收到停止请求时抛出 EvaluationCancelled，模型或外部依赖错误继续向外传播。
     """
     from app.persistence.milvus.knowledge_store import KnowledgeVectorStore
 
     def status(note: str) -> None:
+        """向调用方报告当前阶段，不配置回调时不输出。
+
+        参数：
+            note：即将执行或刚完成步骤的中文说明。
+        """
         if on_status:
             on_status(note)
 
@@ -369,6 +502,7 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
     if mode == "online" and (not generate or collection is not None and collection != rag_settings.milvus_collection):
         raise ValueError("在线图使用真实配置集合且必须生成，不能用离线集合覆盖")
     def check_stop() -> None:
+        """检查停止回调；请求停止时抛出 EvaluationCancelled，保留已完成单元。"""
         if should_stop and should_stop():
             raise EvaluationCancelled()
 
@@ -388,6 +522,13 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
     if on_progress:
         on_progress(progress_done, progress_total, "", "")
     def key_for(case: dict[str, Any], strategy: str, threshold: float | None = None) -> str:
+        """构造包含切分、门槛、题号和策略的检查点单元唯一键。
+
+        参数：
+            case：提供 split 与 id 的当前题目。
+            strategy：离线检索策略名或 online。
+            threshold：在线试跑门槛，离线单元使用 None。
+        """
         return json.dumps([case["split"], threshold, case["id"], strategy], separators=(",", ":"))
 
     all_complete = False
@@ -443,6 +584,7 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
         checkpoint["evaluationProgress"] = {"completed": progress_done, "total": progress_total}
 
     def persist() -> None:
+        """把完整单元和当前进度写入检查点并调用持久化回调，未启用检查点则跳过。"""
         if checkpoint is not None and on_checkpoint:
             checkpoint["completed_units"] = units
             checkpoint["evaluationProgress"] = {"completed": len(units), "total": progress_total}
@@ -484,6 +626,15 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
     check_stop()
 
     def evaluate(case: dict[str, Any], strategy: str, threshold: float | None = None) -> dict[str, Any]:
+        """执行或恢复一个完整检索、生成、评审单元，保存结果后通知进度。
+
+        参数：
+            case：包含标注及分类信息的待评题目。
+            strategy：离线检索策略或真实工作流标识 online。
+            threshold：在线图使用的检索门槛，离线调用不传。
+
+        返回单题记录；已完成单元直接复用，新增单元在持久化后才增加完成计数。
+        """
         nonlocal progress_done
         check_stop()
         if units is not None:
@@ -546,6 +697,7 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
             calibration = [r for r in trial if "search_faq" in r.get("actual_tools", [])]
             if not calibration:
                 raise ValueError("validation未执行search_faq，不能标定知识阈值")
+            # 仅比较 validation 中真正调用知识检索的题目，惩罚不安全回答、误拒与可答题缺漏。
             loss = sum((r["unsafe_answer"] or 0) + (r["false_refusal"] or 0) +
                        (0 if r["expected_refusal"] else 1 - r["completeness"]) for r in calibration) / len(calibration)
             scans.append((loss, threshold, trial))
@@ -584,6 +736,12 @@ def run(*, dataset: Path | None = None, generate: bool = True, collection: str |
 
 
 def write_report(report: dict[str, Any], path: Path) -> None:
+    """用同目录临时文件和原子替换写入报告，退出时清理残留临时文件。
+
+    参数：
+        report：需要保存的完整评估报告。
+        path：目标 JSON 路径，父目录不存在时创建，已有报告可被替换。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -598,7 +756,14 @@ def write_report(report: dict[str, Any], path: Path) -> None:
 
 
 def apply_manual_reviews(report: dict[str, Any], reviews: list[dict[str, Any]]) -> dict[str, Any]:
-    """人工结果保留评审者与说明，不覆写自动judge；键为strategy/id。"""
+    """按策略与题号导入人工结果，保留评审者和说明，不覆写自动评审。
+
+    参数：
+        report：原地更新人工复核字段的评估报告。
+        reviews：含 strategy、id、status、reviewer 和 notes 的复核记录。
+
+    pending 项跳过；未知题目或不完整复核结果抛出 ValueError，返回原报告。
+    """
     indexed = {(r["strategy"], r["id"]): r for r in report["cases"]}
     for review in reviews:
         key = (review["strategy"], review["id"])
@@ -613,6 +778,11 @@ def apply_manual_reviews(report: dict[str, Any], reviews: list[dict[str, Any]]) 
 
 
 def main() -> None:
+    """解析离线、在线、重算及人工复核选项，保存报告并打印策略汇总。
+
+    CLI 可指定题集、集合、评审配置、门槛与隔离写权限；优先导入已有复核报告，
+    其次重算旧报告，否则运行新评估。可另外导入或导出人工复核 JSON。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--report", type=Path)

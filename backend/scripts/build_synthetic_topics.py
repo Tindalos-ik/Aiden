@@ -22,16 +22,36 @@ CORE_NAMES={'dataset.json','train.jsonl','validation.jsonl','test.jsonl','proven
 
 
 def save(path: Path, value):
+    """创建父目录并将对象写为带缩进的 UTF-8 JSON，覆盖同名文件。
+
+    参数：
+        path：输出文件路径。
+        value：可由 JSON 序列化的快照、清单或统计对象。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 
 
 def jsonl(path: Path, rows):
+    """创建父目录并将记录按每行一个 JSON 对象写入文件。
+
+    参数：
+        path：输出 JSONL 文件路径，同名文件会被覆盖。
+        rows：按输出顺序遍历的记录集合。
+    """
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in rows),encoding='utf-8')
 
 
 def batches(root: Path, stage: str):
+    """读取指定阶段的有效原始批次，核对作者元数据并返回路径与批次二元组列表。
+
+    参数：
+        root：包含 raw 子目录的数据集目录。
+        stage：需要筛选的创作或审核阶段名称。
+
+    明确排除的批次跳过；作者或批次 ID 无效时抛出 ValueError。
+    """
     values=[]
     for path in sorted((root/'raw').glob('*.json')):
         item=json.loads(path.read_text(encoding='utf-8'))
@@ -46,7 +66,14 @@ def batches(root: Path, stage: str):
 
 
 def expression_variants(batch,item):
-    """显式追加索引不改变既有原文或身份；单个来源最多五个槽位。"""
+    """按明确的起始槽位枚举表达变体，不改变原文或身份，单来源最多五个槽位。
+
+    参数：
+        batch：原始表达批次，提供可选的默认 variant_start。
+        item：包含 variants 及可选起始槽位的单个场景表达记录。
+
+    返回带稳定索引的枚举器；索引范围无效时抛出 ValueError。
+    """
     start=item.get('variant_start',batch.get('variant_start',0))
     if not isinstance(start,int) or isinstance(start,bool) or start<0 or start+len(item['variants'])>5:
         raise ValueError('variant start and count must fit the five-sample origin cap')
@@ -54,6 +81,13 @@ def expression_variants(batch,item):
 
 
 def captured_reviews(batch):
+    """校验审核时捕获的完整输入快照，返回以不透明 ID 索引的输入记录。
+
+    参数：
+        batch：包含作者类型、输入记录数量、捕获方式和 SHA-256 的审核批次。
+
+    按原捕获方式恢复换行与序列化格式；数量、摘要或 ID 唯一性异常时拒绝使用。
+    """
     rows=batch.get('input_rows')
     if not isinstance(rows,list) or len(rows)!=batch.get('input_rows_count'): raise ValueError('review requires complete captured input rows')
     if batch['author']['flavor']=='fast':
@@ -69,17 +103,44 @@ def captured_reviews(batch):
 
 
 class Groups:
-    def __init__(self, ids): self.parent={k:k for k in ids}
+    """用并查集合并语义或词面重复的场景，并以最小 ID 作为组代表。"""
+    def __init__(self, ids):
+        """为每个场景创建独立集合。
+
+        参数：
+            ids：全部场景 ID 的可迭代对象。
+        """
+        self.parent={k:k for k in ids}
     def find(self,k):
+        """查找场景所属组代表，并压缩经过的父节点路径。
+
+        参数：
+            k：已登记的场景 ID 或组代表。
+        """
         if self.parent[k]!=k: self.parent[k]=self.find(self.parent[k])
         return self.parent[k]
     def union(self,a,b):
+        """合并两个场景所在集合，将较小代表作为共同父节点。
+
+        参数：
+            a：需要合并的第一个场景或组代表。
+            b：需要合并的第二个场景或组代表。
+        """
         a,b=self.find(a),self.find(b)
         self.parent[max(a,b)]=min(a,b)
-    def mapping(self): return {k:self.find(k) for k in self.parent}
+    def mapping(self):
+        """返回每个场景 ID 到最终组代表的映射，同时压缩各节点路径。"""
+        return {k:self.find(k) for k in self.parent}
 
 
 def forms(text):
+    """按可观察词形和字符长度生成可重叠的语言风格近似标记。
+
+    参数：
+        text：需要筛查的完整问题原文。
+
+    返回方法声明、标记列表和长度，不把启发式标记视为人工语义结论。
+    """
     patterns={'spoken':r'咋|啥|啊|呀|呢|呗|嘛|咱|帮我|怎么','emotional':r'气死|生气|无语|离谱|(?<!麻)烦|服了|崩溃|！|!!','polite':r'请|麻烦|谢谢|您好|劳驾','urgent':r'急|赶|立刻|马上|尽快|来不及','complaint':r'投诉|一直|还没|怎么又|太差|离谱|失望','negation':r'不|没|无|别|并非','turn':r'但是|但|不过|可是|却|结果','conditional':r'如果|要是|假如|若|的话','quotation':r'[“”「」"]'}
     result=[k for k,p in patterns.items() if re.search(p,text)]
     if len(text)<=24: result.append('short')
@@ -93,7 +154,13 @@ REQUIRED_LANGUAGE_STYLES={'standard','short','colloquial_short','colloquial_long
 
 
 def language_examples(root):
-    """Only literal model-audited candidates; no automatic inference of typo/order."""
+    """读取模型审过的字面风格例子，不自动推断错字或语序类型。
+
+    参数：
+        root：包含风格候选和语言覆盖补充文件的数据集目录。
+
+    统一风格别名，排除非要求类别以及对侧审核低分或有问题标记的例子。
+    """
     aliases={'emotion':'emotional','repetition':'word_repetition','word_order_context_fronted':'word_order_variation','word_order_request_led':'word_order_variation','condition':'conditional'}
     result=[]
     for name in ('style_audit_candidates.json','language_coverage_additions.json'):
@@ -108,6 +175,14 @@ def language_examples(root):
 
 
 def language_coverage(chosen,examples):
+    """核对保留样本中的字面风格证据，返回模型例证覆盖与启发式频数。
+
+    参数：
+        chosen：最终选中样本，包含输入摘要及跨作者审核历史。
+        examples：从风格审查文件读取并规范化的字面例证。
+
+    不在最终样本中的例子跳过；原文片段或输入摘要不一致时抛出 ValueError。
+    """
     by_id={row['id']:row for row in chosen}; supported=defaultdict(list)
     for example in examples:
         row=by_id.get(example['source_sample_id'])
@@ -124,6 +199,13 @@ def language_coverage(chosen,examples):
 
 
 def scenes(root):
+    """读取场景创作批次，补齐字段并校验唯一 ID 与标签后返回场景列表。
+
+    参数：
+        root：包含原始场景批次的数据集目录。
+
+    支持按 columns 表示的行记录；缺少必要场景信息、ID 重复或无场景时拒绝继续。
+    """
     result=[]; ids=set()
     for path,batch in batches(root,'scenarios'):
         for item in batch['scenarios']:
@@ -142,6 +224,14 @@ def scenes(root):
 
 
 def semantic_groups(root,items):
+    """合并完全相同的规范语义及当前候选中经审核确认重复的场景。
+
+    参数：
+        root：包含语义候选和原始审核批次的数据集目录。
+        items：当前场景列表，用其指纹匹配审核绑定的快照。
+
+    返回并查集与审核决策列表；忽略旧场景快照的审核，当前候选越界、重复或审核不全时拒绝继续。
+    """
     groups=Groups(s['scenario_id'] for s in items)
     canonical={}
     for s in items:
@@ -165,6 +255,14 @@ def semantic_groups(root,items):
 
 
 def allocate(groups,seed):
+    """按语义整组确定性打乱并分配训练、验证、测试集合。
+
+    参数：
+        groups：已合并重复场景的并查集。
+        seed：局部随机数生成器种子，使相同分组下的分配可重现。
+
+    测试与验证各取组数的十分之一向下取整，剩余组进入训练集。
+    """
     mapping=groups.mapping(); keys=sorted(set(mapping.values()))
     random.Random(seed).shuffle(keys); n=len(keys)//10
     assignment={g:'test' if i<n else 'validation' if i<2*n else 'train' for i,g in enumerate(keys)}
@@ -172,6 +270,14 @@ def allocate(groups,seed):
 
 
 def plan(root,seed):
+    """在表达创作前冻结场景分组与集合分配，保存场景及带指纹的计划。
+
+    参数：
+        root：场景、审核输入及冻结计划所在目录。
+        seed：整组随机分配的种子。
+
+    返回计划；已有计划与重算结果不同则拒绝覆盖，要求建立新版本。
+    """
     items=scenes(root); groups,decisions=semantic_groups(root,items)
     allocation=allocate(groups,seed)
     value={'seed':seed,'stage':'before_expression_generation','scenes_hash':fingerprint(items),'origins':allocation,'semantic_review_status':'automated_worker_review_not_human','semantic_decisions':decisions}
@@ -183,7 +289,14 @@ def plan(root,seed):
 
 
 def semantic_candidates(root):
-    """先生成候选供Vibe盲审，再冻结分组；检索不是语义全对保证。"""
+    """生成供盲审的词面候选对，再供后续冻结分组使用，不保证语义重复全覆盖。
+
+    参数：
+        root：读取场景并写入候选 JSONL 与候选清单的目录。
+
+    使用二元字符倒排取前十二个候选，以 SequenceMatcher 相似度 0.65 筛选；
+    保存场景指纹并返回候选数和场景数。
+    """
     items=scenes(root); inverted=defaultdict(set); index={s['scenario_id']:s for s in items}; result=[]
     for a in items:
         text=a['canonical_semantics']; grams={text[i:i+2] for i in range(len(text)-1)}
@@ -199,6 +312,17 @@ def semantic_candidates(root):
 
 
 def assemble(root,seed):
+    """重放原始批次并组装合成预标签数据，返回成功码 0 或未达发布条件码 2。
+
+    参数：
+        root：包含配置、冻结计划、原文创作批次和盲审记录的目录。
+        seed：整组切分、标签数量配额抽样及审查样本选择的随机种子。
+
+    校验原文与盲审身份，合并跨场景词面重复后整组重分配，再执行质量、
+    标签证据、每组五条上限和样本配额筛选。达到总量、独立组与风格覆盖
+    条件才写正式数据和清单，否则仅写诊断；已有 dataset.json 时拒绝覆盖。
+    所有产物仍标记待人工审核，不把跨作者模型审核当作人工真值。
+    """
     if (root/'dataset.json').exists(): raise ValueError('assembled dataset is immutable; replay into a new output directory')
     config=json.loads((root/'config_snapshot.json').read_text(encoding='utf-8'))
     dataset_version=config['dataset_version']
@@ -265,8 +389,7 @@ def assemble(root,seed):
                     groups.union(a['scenario_id'],b['scenario_id'])
     allocation=allocate(groups,seed)
     kept=[]; counts=Counter(); hashes=set(); normalized_kept=set()
-    # Required language examples still pass the same blind gate; prioritize only
-    # before the whole-group five-variant cap, never bypass quality or labels.
+    # 风格必需例证仅在每组五条上限之前优先排序，仍须通过相同盲审质量和标签检查。
     candidates.sort(key=lambda row:(row['id'] not in style_required_ids,row['id']))
     for row in candidates:
         d=reviews.get(row['id']); text=row['original_question']
@@ -285,6 +408,7 @@ def assemble(root,seed):
         row.update(origin_group_id=group,group_id=group,semantic_cluster=group,taxonomy_version=TAXONOMY_VERSION,input_version=INPUT_VERSION,annotation_status='prelabel',annotation_method='vibe_literal_generation_crossworker_blind_review',annotation_revision='vibe-topics-fixed-v2',annotation_audit=[],human_reviewed=False,privacy_confirmed=False,privacy_reviewer=None,annotator=None,classification_status='predicted',data_version=dataset_version,source='synthetic',source_refs=[{'source':'synthetic','scenario_id':row['scenario_id'],'origin_group_id':group,'batch_id':row['generation_batch']}],prelabel_history=[{'method':'crossworker_blind_review','author':review_authors[row['id']],'review':d,'human_reviewed':False}])
         kept.append(row)
     target={1:3250,2:1500,3:250}; chosen=[]
+    # 按单、双、三标签配额选样；单标签额外保障每类至少一百个独立来源组。
     for n in (1,2,3):
         bucket=[r for r in kept if len(r['labels'])==n]; random.Random(seed+n).shuffle(bucket)
         mandatory=[row for row in bucket if row['id'] in style_required_ids]; used={row['id'] for row in mandatory}
@@ -342,7 +466,13 @@ def assemble(root,seed):
 
 
 def handoff(root):
-    """仅输出原文和稳定ID给另一worker，绝不暴露目标标签、场景或split。"""
+    """为对侧作者输出原文与不透明稳定 ID，不暴露目标标签、场景或集合。
+
+    参数：
+        root：读取创作与审核批次、保存交接文件及私有索引的数据集目录。
+
+    验证已有审核身份与文本摘要，输出全部及尚未审核输入，并刷新提示词快照。
+    """
     counts={}; private={}
     prior_index=json.loads((root/'blind_review_index.json').read_text(encoding='utf-8')) if (root/'blind_review_index.json').exists() else {}
     covered=set()
@@ -388,6 +518,15 @@ def handoff(root):
 
 
 def replay(source,output,seed):
+    """校验源产物摘要，把重放所需输入复制到新目录后重新组装数据。
+
+    参数：
+        source：已发布合成数据的源目录，必须包含清单和配置。
+        output：尚不存在且位于源目录外部的重放输出目录。
+        seed：传给重新组装阶段的确定性切分与抽样种子。
+
+    返回组装退出码；拒绝覆盖目录、版本不一致或源核心文件摘要变化。
+    """
     if source is None or output is None: raise ValueError('replay requires --source and a new --output directory')
     source=source.resolve(); output=output.resolve()
     if output.exists(): raise ValueError('replay output must not exist; user annotations and published data are never overwritten')
@@ -408,6 +547,10 @@ def replay(source,output,seed):
     return assemble(output,seed)
 
 def main():
+    """解析阶段、源目录、输出目录与种子，分发候选、冻结、交接、组装或重放。
+
+    返回对应阶段退出码；source 仅供 replay 使用，其余阶段可采用默认数据目录。
+    """
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase',choices=['candidates','plan','handoff','assemble','replay'])
     parser.add_argument('--output',type=Path)

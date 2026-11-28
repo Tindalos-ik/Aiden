@@ -1,7 +1,14 @@
-﻿#requires -Version 5.1
+﻿<#
+.SYNOPSIS
+准备本地 MySQL 表和演示账号，并启动 FastAPI 与 Vite。
+.DESCRIPTION
+检查配置与依赖，启动 MySQL，按最终 ORM 模型创建缺少的表；
+保留已有业务数据，结束时关闭本脚本启动的应用进程。
+.PARAMETER EnableConversationMining
+启用独立的对话挖掘定时进程；默认不启动该进程，避免启动网站时调用抽取模型。
+#>
+#requires -Version 5.1
 
-# 显式启用本地对话挖掘定时进程：.\start.ps1 -EnableConversationMining
-# 默认启动不运行挖掘，不会因启动网站而调用抽取模型。
 param([switch]$EnableConversationMining)
 
 $ErrorActionPreference = 'Stop'
@@ -21,10 +28,17 @@ $mysqlEnv = Join-Path $root 'deploy\.env.mysql'
 $backendEnv = Join-Path $backend '.env'
 $composeFile = Join-Path $root 'deploy\compose.mysql.yml'
 $python = Join-Path $backend '.venv\Scripts\python.exe'
-$alembic = Join-Path $backend '.venv\Scripts\alembic.exe'
 $logDir = Join-Path $backend '.tmp'
 
 function Read-DotEnvValue {
+    <#
+    .SYNOPSIS
+    从指定环境文件读取一个配置值，去除首尾空白及成对引号。
+    .PARAMETER Path
+    待读取的环境文件路径。
+    .PARAMETER Name
+    配置键名；文件中没有对应键时返回空字符串。
+    #>
     param([string]$Path, [string]$Name)
 
     $prefix = "$Name="
@@ -87,14 +101,11 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 & $python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
 if ($LASTEXITCODE -ne 0) { throw 'backend/.venv must use Python 3.10 or newer.' }
 
-& $python -c 'import fastapi, uvicorn, sqlalchemy, alembic, langgraph, langchain, langchain_openai, langfuse.langchain, pymysql' *> $null
+& $python -c 'import fastapi, uvicorn, sqlalchemy, langgraph, langchain, langchain_openai, langfuse.langchain, pymysql' *> $null
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Installing backend dependencies...'
     & $python -m pip install -r (Join-Path $backend 'requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Backend dependency installation failed.' }
-}
-if (-not (Test-Path -LiteralPath $alembic -PathType Leaf)) {
-    throw 'Alembic CLI is missing from backend/.venv. Reinstall backend/requirements.txt.'
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $frontend 'node_modules\vite\bin\vite.js') -PathType Leaf)) {
@@ -127,9 +138,9 @@ if (-not $mysqlReady) { throw 'MySQL did not become healthy within two minutes.'
 
 Push-Location $backend
 try {
-    Write-Host 'Applying database migrations...'
-    & $alembic -c alembic.ini upgrade head
-    if ($LASTEXITCODE -ne 0) { throw 'Database migration failed.' }
+    Write-Host 'Initializing database tables...'
+    & $python -m scripts.init_database
+    if ($LASTEXITCODE -ne 0) { throw 'Database initialization failed.' }
 
     Write-Host 'Ensuring local demo users exist...'
     & $python -m scripts.init_demo_users
@@ -146,6 +157,12 @@ if (Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyCont
 }
 
 function Stop-StartedProcessTree {
+    <#
+    .SYNOPSIS
+    结束本脚本启动的进程及其子进程，已退出或空进程无需处理。
+    .PARAMETER Process
+    Start-Process 返回的进程对象；停止失败时向终端报告警告。
+    #>
     param([System.Diagnostics.Process]$Process)
 
     if (-not $Process) { return }
@@ -189,7 +206,7 @@ try {
             $response = Invoke-WebRequest -Uri "$apiBaseUrl/api/health" -UseBasicParsing -TimeoutSec 2
             if ($response.StatusCode -eq 200) { $apiReady = $true; break }
         } catch {
-            # The API may still be starting.
+            # 等待 API 完成启动，最终失败时报告日志位置。
         }
     }
     if (-not $apiReady) { throw "FastAPI did not start. Check $apiStderr" }

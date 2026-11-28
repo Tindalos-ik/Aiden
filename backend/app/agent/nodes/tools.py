@@ -1,3 +1,5 @@
+"""构造服务端批准的工具调用，执行评估写入限制，并按工具结果推进核单及退款阶段。"""
+
 import json
 from typing import Any
 from uuid import uuid4
@@ -20,9 +22,21 @@ _TOOL_NODE_BY_NAME = {name: f"run_{name}" for name in _TOOLS_BY_NAME}
 
 
 def make_dispatch_tool_call(evaluation: dict[str, Any] | None) -> StateNode[SupportState, None]:
-    """绑定评估写入闸门；未经授权或未隔离的业务写工具不得派发。"""
+    """绑定评估写入限制，创建只派发已授权工具的节点。
+
+    参数：
+        evaluation：评估配置；写工具要求明确授权、隔离环境和匹配的 eval_ 账号。
+
+    返回派发节点；配置对象会记录被阻止的写工具名称。
+    """
     async def dispatch_tool_call(state: SupportState) -> dict[str, Any]:
-        """由服务端构造已批准的工具调用，避免模型漏调工具或改写订单参数。"""
+        """从服务端状态组装唯一工具调用，命中本轮缓存时同时返回工具消息。
+
+        参数：
+            state：含工具白名单、已核验订单、语义编号及退款授权的图状态。
+
+        不允许模型改写工具名或授权目标；评估写入隔离条件不满足时抛出 ValueError。
+        """
         allowed_names = state.get("allowed_tools", [])
         if len(allowed_names) != 1 or allowed_names[0] not in _TOOLS_BY_NAME:
             return {"allowed_tools": [], "direct_reply": _TOOL_REJECTED_REPLY}
@@ -117,7 +131,13 @@ def make_dispatch_tool_call(evaluation: dict[str, Any] | None) -> StateNode[Supp
 
 
 def after_tools(state: SupportState) -> dict[str, Any]:
-    """工具返回后关闭本轮权限；物流前置查单只有唯一目标才开放物流工具。"""
+    """缓存新工具结果，并推进列表选择、退款核单或政策阶段。
+
+    参数：
+        state：工具调用后的图状态，含最新工具消息、缓存键和待处理阶段标志。
+
+    返回状态增量；仅明确的后续核验阶段可继续开放工具，其余结果收回白名单。
+    """
     updates: dict[str, Any] = {}
     latest = state.get("messages", [])[-1]
     cache_key = state.get("pending_cache_key")

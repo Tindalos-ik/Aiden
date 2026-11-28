@@ -48,7 +48,7 @@ graph TD
 | --- | --- | --- |
 | 前端 | React 18、TypeScript 5.7、Vite 6、React Router 6、TanStack Query 5、Ant Design 5 | [package.json](frontend/package.json) 声明范围，lockfile 记录解析版本 |
 | API 与编排 | Python 3.10+、FastAPI、LangChain、LangGraph、OpenAI 兼容模型接口 | [基础依赖](backend/requirements.txt)；模型服务另行准备 |
-| 关系型数据 | MySQL、SQLAlchemy、Alembic、PyMySQL | [数据库依赖](backend/requirements-db.txt)；[Compose](deploy/compose.mysql.yml) 使用 MySQL 8.4 |
+| 关系型数据 | MySQL、SQLAlchemy、PyMySQL | [数据库依赖](backend/requirements-db.txt)；[Compose](deploy/compose.mysql.yml) 使用 MySQL 8.4 |
 | 检索 | Milvus 2.5+、embedding、原生 BM25、RRF、BGE reranker | [RAG 依赖](backend/requirements-rag.txt)；Milvus、权重及模型服务单独部署 |
 | 旁路分类 | 独立分类训练与推理依赖 | [分类器依赖](backend/requirements-topic-classifier.txt)，不随基本网站安装完成 |
 | 观测 | Langfuse SDK 与员工只读接口 | 公钥、私钥、服务地址三项齐全时启用上报 |
@@ -116,11 +116,12 @@ if (!(Test-Path backend/.venv/Scripts/python.exe)) { python -m venv backend/.ven
 
 ### 5.2 启动前审阅写入
 
-`start.ps1` 会启动 MySQL、执行 `alembic upgrade head` 并初始化两个普通演示用户。迁移会改变结构，部分历史迁移会删除旧表；新环境建议使用独立演示库，升级既有库前审阅迁移和备份方案。
+`start.ps1` 会启动 MySQL、执行 `python -m scripts.init_database` 并初始化两个普通演示用户。表结构以 `models.py` 的 `Base.metadata` 为唯一来源；初始化读取 `backend/.env`，只在当前数据库中补建缺失模型表，不创建数据库、不清空数据，也不自动修改已有列。
 
 | 操作 | 写入范围与准备事项 |
 | --- | --- |
-| `start.ps1` | 按需创建虚拟环境、安装基础依赖、启动容器、迁移结构、在 `users` 新增缺失演示身份、启动 API/Vite |
+| `start.ps1` | 按需创建虚拟环境、安装基础依赖、启动容器、补建缺失模型表、在 `users` 新增缺失演示身份、启动 API/Vite |
+| `scripts.init_database` | 在 `backend` 目录执行 `python -m scripts.init_database`；仅创建当前数据库缺失的最终模型表，保留现有表与数据 |
 | `scripts.init_demo_users` | 新增缺失的 maya/chen 普通用户，保留已有密码；订单另行准备 |
 | `scripts.init_staff_user` | 根据显式环境变量新增 `staff` 用户，已有邮箱会拒绝创建 |
 | `sql/test.sql` | 导入用户、商品、订单、物流、售后、政策、FAQ、会话、消息、工单及低置信度演示记录；连接时显式选择目标库，固定键冲突保留已有行 |
@@ -156,7 +157,7 @@ $env:FASTAPI_PORT = '8100'
 
 ### 5.4 手动启动与可选挖掘
 
-已完成迁移和数据准备时，分别在两个 PowerShell 窗口启动：
+已完成模型表初始化和数据准备时，分别在两个 PowerShell 窗口启动：
 
 ```powershell
 # 后端窗口，从仓库根目录进入
@@ -173,7 +174,7 @@ $env:VITE_API_PROXY_TARGET = 'http://127.0.0.1:8000'
 npm run dev
 ```
 
-手动启动不执行迁移或初始化账号。修改 API 端口时同步代理，避开 embedding 默认端口 `8001`；已有进程环境变量可能优先于 `.env`。remote 请求失败不会切回 mock。
+手动启动不执行模型表或账号初始化。修改 API 端口时同步代理，避开 embedding 默认端口 `8001`；已有进程环境变量可能优先于 `.env`。remote 请求失败不会切回 mock。
 
 历史挖掘默认关闭。需要定时抽取并入库时，在根目录使用：
 
@@ -195,7 +196,7 @@ npm run dev
 | 售后与人工 | [售后路由](backend/app/api/routes/service_workflow.py)、[员工路由](backend/app/api/routes/staff.py) | `/api/service`、`/api/staff/service`、`/api/staff/queue` 等 |
 | 知识与评估 | `backend/app/services/rag/`、`backend/evals/`、`backend/scripts/` | 建库、召回、审核、挖掘、离线/在线评估 |
 | 前端 | `frontend/src/pages/`、`components/`、`api/`、[types.ts](frontend/src/types.ts) | 页面、组件、mock/remote 适配器和契约 |
-| 数据库演进 | `backend/alembic/versions/`、[test.sql](sql/test.sql) | 迁移与显式演示数据；用途不可互换 |
+| 数据库结构与初始化 | [models.py](backend/app/persistence/mysql/models.py)、[init_database.py](backend/scripts/init_database.py)、[test.sql](sql/test.sql) | 最终模型表初始化与显式演示数据；用途不可互换 |
 | 本地运行 | [start.ps1](start.ps1)、`deploy/` | 启动进程与 MySQL 配置 |
 
 前端生产构建和预览命令在 `frontend/` 执行 `npm run build`、`npm run preview`。
@@ -214,4 +215,4 @@ npm run dev
 | 旁路研究与训练 | [主题分类器](docs/主题分类器.md)、[模型微调](docs/模型微调.md) |
 | 项目讲解与政策参考 | [项目总结](docs/项目总结.md)、[售后政策外部参考](docs/售后政策外部参考.md) |
 
-开发和文档维护遵循 [AGENTS.md](AGENTS.md)。契约变更同时检查前端类型、适配器和后端 schema；历史运行记录按日期与环境保留。`docs/Aiden.md` 本轮保持原样。
+开发和文档维护遵循 [AGENTS.md](AGENTS.md)。契约变更同时检查前端类型、适配器和后端 schema；历史运行记录按日期与环境保留。

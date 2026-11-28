@@ -1,6 +1,6 @@
 """MySQL 连接、Engine 缓存和短生命周期 Session 工具。
 
-连接串只从进程环境变量 DATABASE_URL 读取，避免在代码或 Alembic 配置中保存密码。
+连接串只从进程环境变量 DATABASE_URL 读取，避免在代码中保存密码。
 模块导入不会连接数据库，也不会自动创建或修改表；所有业务函数应尽早关闭 Session，
 特别是模型异步流式调用期间不得持有同步数据库会话。
 """
@@ -37,6 +37,9 @@ def _engine_for_url(database_url: str) -> Engine:
 
     pool_pre_ping 会在借出连接前检查连接是否仍有效；pool_recycle 定期更换长连接，
     降低 MySQL 服务端关闭空闲连接后复用到失效连接的概率。
+
+    参数：
+        database_url：包含驱动、凭据和库名的 SQLAlchemy 连接地址，同时作为缓存键。
     """
     return create_engine(database_url, pool_pre_ping=True, pool_recycle=1800)
 
@@ -51,7 +54,11 @@ def get_engine() -> Engine:
 
 @lru_cache(maxsize=4)
 def _session_factory_for_url(database_url: str) -> sessionmaker[Session]:
-    """为每个 URL 复用 Session 工厂，并将会话对象绑定到对应的 Engine。"""
+    """为每个 URL 复用 Session 工厂，关闭自动刷新及提交后过期。
+
+    参数：
+        database_url：绑定引擎的 SQLAlchemy 连接地址，同时作为工厂缓存键。
+    """
     return sessionmaker(bind=_engine_for_url(database_url), autoflush=False, expire_on_commit=False)
 
 

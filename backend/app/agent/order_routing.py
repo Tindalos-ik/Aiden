@@ -1,3 +1,5 @@
+"""依据结构化语义核验订单引用，将查询诉求转换为服务端控制的工具权限。"""
+
 from typing import Any
 
 from langchain_core.messages import BaseMessage
@@ -9,7 +11,11 @@ from app.agent.prompt import _FALLBACK_REPLY
 
 
 def _clarification_reply(result: dict[str, Any]) -> str:
-    """使用受控追问模板，避免分类器把凭据或无关要求变成用户可见问题。"""
+    """生成受控追问，阻止分类器把凭据要求或无关内容变为用户可见问题。
+
+    参数：
+        result：包含意图和可选澄清问题的语义字典；商品问题还需通过长度与敏感词检查。
+    """
     intent = result.get("intent")
 
     if intent == "order":
@@ -35,7 +41,16 @@ def _semantic_route(
     classification: IntentClassification, result: SemanticExtraction, messages: list[BaseMessage],
     same_turn_order_options: list[str] | None = None,
 ) -> dict[str, Any]:
-    """依模型的引用类型选工具；服务端只核对原文来源、列表归属和用户数据范围。"""
+    """按引用类型选择查询工具，并复核原文来源、列表归属与订单授权范围。
+
+    参数：
+        classification：固定意图及分类置信度，决定查询类别而非直接决定权限。
+        result：补全问题、订单引用实体和澄清标志的结构化结果。
+        messages：会话消息，用于读取本轮原文及最近的规范订单列表。
+        same_turn_order_options：本轮前序诉求已核验的订单选项；为空时查找历史列表。
+
+    返回状态增量；跨轮列表选择须重新查本人订单，本轮已核验列表可直接授权物流。
+    """
     data = result.model_dump()
     data["intent"] = classification.intent
     data["cofidence"] = classification.cofidence

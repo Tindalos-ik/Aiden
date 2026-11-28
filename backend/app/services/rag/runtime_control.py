@@ -30,12 +30,16 @@ class AlreadyRunningError(RuntimeError):
 class _InstanceLock:
     """基于文件句柄的非阻塞进程锁。
 
-    需要说明一个边界：`msvcrt.locking` / `fcntl.flock` 属于建议锁，只约束同样走本实现的进程，
-    不阻止运维手工启动的第二个副本。非 Windows 上退化为“独占创建 + 写入 pid”，仍然是打开文件
-    后立即判断能否独占，语义一致。
+    Windows 使用 `msvcrt.locking`，其他系统使用 `fcntl.flock`；锁绑定打开的文件句柄，
+    进程退出后由操作系统释放。它只约束采用相同锁路径与协议的任务，不能阻止绕过本实现的程序。
     """
 
     def __init__(self, path: Path) -> None:
+        """记录锁文件位置，尚不打开文件或占用系统锁。
+
+        参数：
+            path：所有参与互斥的任务共同使用的锁文件路径。
+        """
         self._path = path
         self._handle = None
 
@@ -66,7 +70,11 @@ class _InstanceLock:
         self._handle = handle
 
     def release(self, *, keep_file: bool = False) -> None:
-        """释放锁并删除锁文件；重复调用是安全的。"""
+        """释放持有的系统锁并关闭句柄；未持锁时直接返回。
+
+        参数：
+            keep_file：是否保留锁文件；共享固定路径时应保留，避免删除后产生不同文件上的锁。
+        """
         handle = self._handle
         if handle is None:
             return
@@ -104,6 +112,7 @@ class MiningRuntimeControl:
     _lock: _InstanceLock = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        """根据本次运行的 lock_path 创建锁对象，实际加锁留给 acquire。"""
         self._lock = _InstanceLock(self.lock_path)
 
     def acquire(self) -> None:
@@ -111,7 +120,11 @@ class MiningRuntimeControl:
         self._lock.acquire()
 
     def release(self, *, keep_file: bool = False) -> None:
-        """释放实例锁；共享多进程稳定路径可保留文件，避免 unlink 竞争。"""
+        """释放实例锁并关闭底层句柄。
+
+        参数：
+            keep_file：是否保留共享锁文件，保留可避免多进程删除文件造成的竞争。
+        """
         self._lock.release(keep_file=keep_file)
 
     def request_stop(self) -> None:

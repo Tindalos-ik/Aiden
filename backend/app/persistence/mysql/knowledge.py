@@ -95,7 +95,11 @@ class PendingChunk:
 
 
 def _row_to_chunk(chunk: KnowledgeChunk) -> KnowledgeChunkRow:
-    """把 ORM 行转成普通数据对象，避免 ORM 对象离开 Session。"""
+    """把 ORM 行转成普通数据对象，避免 ORM 对象离开 Session。
+
+    参数：
+        chunk：当前会话读取的知识块实体。
+    """
     return KnowledgeChunkRow(
         id=chunk.id,
         chunk_key=chunk.chunk_key,
@@ -146,6 +150,15 @@ def upsert_source_chunks(
     判定“哪些旧块作废”在本次写入结束后按主键差集完成，不使用时间戳比较：`created_at` 只在
     首次插入时写入，不会随更新刷新，若拿它和本次运行时间比较，所有早于本次运行的行都会被
     误判为旧块，导致已向量化的块每次重导入都被打回待向量化。
+
+    参数：
+        source_type：来源种类，与 source_id 一起限定本次替换范围。
+        source_id：来源的稳定标识，同一来源的旧块均参与差集判断。
+        chunks：该来源本次完整的结构化块列表；同 chunk_key 仅保留最后一项。
+        source_path：可选来源路径，写入本次所有块用于追溯。
+        source_title：可选来源标题，写入本次所有块。
+
+    返回写入与状态变化计数及键到主键的映射。MySQL 更新为单事务，向量删除由调用方执行。
     """
     # 同一个 chunk_key 只保留最后一条，与数据库唯一键的“后写覆盖”语义保持一致。
     deduped: dict[str, dict] = {chunk["chunk_key"]: chunk for chunk in chunks}
@@ -256,6 +269,10 @@ def list_superseded_vector_ids(source_type: str, source_id: str) -> list[str]:
 
     作废时 `vector_id` 会被清空，但 Milvus 侧的向量主键就是块主键，所以这里返回块 id 即可
     定位需要删除的向量；Milvus 对不存在的 id 删除是幂等的，重复清理不会出错。
+
+    参数：
+        source_type：待清理知识的来源种类。
+        source_id：待清理知识的来源稳定标识。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -289,6 +306,10 @@ def link_neighbour_chunks(source_type: str, source_id: str) -> int:
 
     前后块指针只在同一来源内建立，供后续按需拉回相邻块补全语义；它不参与 embedding，
     当前在线检索也没有读取它。
+
+    参数：
+        source_type：要建立相邻关系的来源种类。
+        source_id：限制相邻指针只能落在该来源内的稳定标识。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -315,6 +336,9 @@ def list_pending_chunks(limit: int | None = None) -> list[PendingChunk]:
 
     只读取 `pending`：`need_manual_review` 需要人工拆分，`vectorized` 已经写过 Milvus，
     `superseded` 已作废。
+
+    参数：
+        limit：最多读取的待向量化块数量；None 不额外限制。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -352,6 +376,11 @@ def mark_chunks_vectorized(chunk_ids: list[str]) -> int:
 
     向量库主键就是 knowledge_chunks 主键，因此 `vector_id` 就是块 id 本身；单独保存它是为了
     显式记录“这块确实进过 Milvus”，便于扫描校验。
+
+    参数：
+        chunk_ids：已成功写入 Milvus 的知识块主键；按主键批量更新，不额外检查原状态。
+
+    返回实际影响行数；状态、向量主键和向量化时间在同一事务保存。
     """
     if not chunk_ids:
         return 0
@@ -382,6 +411,9 @@ def list_active_faq_rows(limit: int | None = None) -> list[dict[str, str | None]
 
     只读、不修改任何 FAQ 记录；返回普通字典，调用方在查询结束后不再持有 Session。
     按创建时间和 id 排序，保证同一份数据每次导入顺序一致。
+
+    参数：
+        limit：最多读取的启用 FAQ 条数；None 不额外限制。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -402,6 +434,9 @@ def get_chunks_by_ids(chunk_ids: list[str]) -> list[KnowledgeChunkRow]:
     """按主键读取知识块，不过滤状态，供运维排查与人工核对使用。
 
     在线检索不使用本函数：它必须排除失效块，因此走 `get_vectorized_chunks_by_ids`。
+
+    参数：
+        chunk_ids：要读取的知识块主键序列；输出保留输入顺序并忽略缺失主键。
     """
     if not chunk_ids:
         return []
@@ -421,6 +456,9 @@ def get_vectorized_chunks_by_ids(chunk_ids: list[str]) -> list[KnowledgeChunkRow
     （人工拆分前不该被当作知识）。这些命中项一律不能交给 Agent。
 
     返回顺序与传入的 `chunk_ids` 一致：在线检索按相似度排序后传入，调用方需要保留该排序。
+
+    参数：
+        chunk_ids：Milvus 按候选排序给出的知识块主键序列；缺失或非 vectorized 的块被忽略。
     """
     if not chunk_ids:
         return []
@@ -444,6 +482,11 @@ def list_knowledge_chunks(
     仅返回没有被 superseded 的块；`category` 可选，用于按分类浏览。它不是检索接口：在线
     语义检索由 `app.services.rag.retrieval.semantic_search` 走 Milvus 召回，只接受已向量化
     的块，本函数的 pending / need_manual_review 结果不会进入在线结果。
+
+    参数：
+        category：可选的精确分类过滤值；空字符串不添加过滤。
+        limit：单页最多返回的知识块条数。
+        offset：分页跳过的记录数量。
     """
     factory = get_session_factory()
     with factory() as session:

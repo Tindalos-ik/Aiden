@@ -70,17 +70,30 @@ def _chunk_key(source_id: str, chunk_index: int, content_digest: str) -> str:
 
     键包含内容哈希：内容变化会产生新键（旧键在导入时被置为 superseded 并删除向量），
     因此不会出现“旧行的 embedding_text 与新内容不一致”这种静默错误。
+
+    参数：
+        source_id：所属知识来源的稳定标识。
+        chunk_index：该来源内从零开始的块序号。
+        content_digest：块正文的内容哈希，内容变化时产生不同键。
     """
     return sha256(f"{source_id}\n{chunk_index}\n{content_digest}".encode("utf-8")).hexdigest()
 
 
 def _document_source_id(relative_path: str) -> str:
-    """文档来源标识：相对目录的 POSIX 风格路径，保证跨平台一致。"""
+    """以相对路径生成跨平台一致的文档来源标识。
+
+    参数：
+        relative_path：相对于知识目录的文档路径，转换为 POSIX 风格后参与标识。
+    """
     return f"markdown:{Path(relative_path).as_posix()}"
 
 
 def _faq_source_id(faq_id: str) -> str:
-    """FAQ 来源标识：按 FAQ 行 id 建立，便于单独判断某条 FAQ 是否已入库。"""
+    """按 FAQ 行标识生成来源标识，便于独立导入与状态查询。
+
+    参数：
+        faq_id：业务 FAQ 行的稳定标识。
+    """
     return f"{FAQ_SOURCE_PREFIX}:{faq_id}"
 
 
@@ -89,6 +102,10 @@ def _to_payloads(chunks: list[ChunkDraft], source_id: str) -> list[dict]:
 
     `embedding_text` 在这里生成：它只包含 category、questions、answer，章节路径、内容类型、
     关键条款标记和前后块指针都不进入向量化文本。
+
+    参数：
+        chunks：解析切分所得的知识块草稿，列表顺序决定块序号。
+        source_id：这些块共同所属的稳定来源标识。
     """
     fingerprint = embedding_fingerprint()
     payloads: list[dict] = []
@@ -126,6 +143,11 @@ def index_markdown_file(
 
     文档必须至少有一个标题：所有知识块的章节归属和 category 都来自标题层级，没有标题的
     文档无法切分，这里直接报错而不是生成归属不明的块。
+
+    参数：
+        path：以 UTF-8 读取的 Markdown 源文件路径。
+        relative_path：用于来源标识和展示的相对路径；省略时使用文件名。
+        source_title：可选文档标题，优先于解析结果和文件名提供的标题。
     """
     text = path.read_text(encoding="utf-8")
     display_path = relative_path or path.name
@@ -161,6 +183,9 @@ def index_faq_rows(rows: list[dict[str, str | None]]) -> list[SourceImportResult
 
     每条 FAQ 独立成一个来源（`faq:<行 id>`）：单条答案变更只影响它自己的块，不会牵动其他
     FAQ 的向量。原有 FAQ 业务数据只读，不会被修改或清空。
+
+    参数：
+        rows：FAQ 业务行，包含 id、问题、答案等切块所需字段；缺少标识或无有效块的行跳过。
     """
     results: list[SourceImportResult] = []
     for row in rows:
@@ -196,14 +221,24 @@ def index_faq_rows(rows: list[dict[str, str | None]]) -> list[SourceImportResult
 
 
 def discover_markdown_files(directory: Path, *, pattern: str = "**/*.md") -> list[Path]:
-    """按文件名排序列出目录下的 Markdown 文件，保证导入顺序稳定可复现。"""
+    """按路径排序返回匹配的 Markdown 文件；目录无效时抛出 FileNotFoundError。
+
+    参数：
+        directory：待扫描的知识目录。
+        pattern：相对于目录的 glob 模式，默认递归匹配 Markdown 文件。
+    """
     if not directory.is_dir():
         raise FileNotFoundError(f"知识目录不存在或不是目录：{directory}")
     return sorted(path for path in directory.glob(pattern) if path.is_file())
 
 
 def index_markdown_directory(directory: Path, *, pattern: str = "**/*.md") -> list[SourceImportResult]:
-    """导入目录下所有 Markdown 文件。"""
+    """按稳定路径顺序逐文件导入，返回各来源的 MySQL 写入统计。
+
+    参数：
+        directory：包含 Markdown 源文件的目录，也是来源相对路径的基准。
+        pattern：限定待导入文件的 glob 模式，默认递归匹配 Markdown 文件。
+    """
     results: list[SourceImportResult] = []
     for path in discover_markdown_files(directory, pattern=pattern):
         relative_path = path.relative_to(directory).as_posix()
@@ -223,6 +258,11 @@ def vectorize_pending(
     重新向量化，而 Milvus 侧是 upsert，所以不会产生重复向量。
 
     返回值说明本次扫描与写入条数，便于判断是否还有遗留。
+
+    参数：
+        limit：本次最多读取的待向量化块数量；None 使用仓储层的默认扫描范围。
+        store：可选的 Milvus 存储对象；省略时按向量客户端维度创建。
+        client：可选的向量客户端；省略时使用配置的 BGE-M3 服务。
     """
     pending = knowledge_repo.list_pending_chunks(limit)
     if not pending:
@@ -275,6 +315,11 @@ def reindex_vectorized(
 
     只读取 MySQL，保持块 id 与状态不变；目标集合应先配置为新名字。按页读取避免一次
     持有全部知识，重复执行仍按主键 upsert。pending 块随后由 vectorize_pending 补齐。
+
+    参数：
+        store：目标 Milvus 存储对象；省略时使用当前配置的集合。
+        client：重新计算 dense 向量的客户端；省略时按当前配置创建。
+        page_size：每页读取的 MySQL 块数，必须大于零。
     """
     if page_size <= 0:
         raise ValueError("page_size 必须大于零")
@@ -333,6 +378,13 @@ def migrate_legacy_collection(
     源集合只读，目标集合创建或按同一 chunk_id upsert；不调用 embedding/reranker 服务，
     不改变 MySQL 状态。源、目标 URI 可分别指定；未指定的一侧使用 MILVUS_URI。
     返回 (复制块数, 向量维度)。运行期间应暂停知识写入。
+
+    参数：
+        source_collection：只读旧 dense 集合名称，不得与目标集合相同。
+        target_collection：创建或幂等写入的新 BM25 集合名称。
+        source_uri：源 Milvus 地址；None 使用默认配置。
+        target_uri：目标 Milvus 地址；None 使用默认配置。
+        page_size：每页读取和复制的块数量，必须大于零。
     """
     source_name = source_collection.strip()
     target_name = target_collection.strip()
@@ -398,6 +450,9 @@ def cleanup_superseded_vectors(store: KnowledgeVectorStore | None = None) -> int
     """删除已作废块在 Milvus 中的向量，返回请求删除的条数。
 
     覆盖“文档更新后旧块被 superseded，但删除向量那一步失败”的情况；可重复执行。
+
+    参数：
+        store：执行删除的 Milvus 存储对象；省略时使用当前配置。
     """
     active_store = store or KnowledgeVectorStore()
     active_store.ensure_collection()

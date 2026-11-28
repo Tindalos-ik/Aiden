@@ -1,3 +1,5 @@
+"""定义客服图共享状态及消息追加规则，记录逐项工具权限、证据和退款阶段。"""
+
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import BaseMessage

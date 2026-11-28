@@ -1,3 +1,5 @@
+"""拆分本轮客服诉求，复核意图、原话与目标组合，并授予逐项工具或人工路由权限。"""
+
 import json
 import logging
 from typing import Any
@@ -52,7 +54,15 @@ _REQUEST_GOALS = {
 def _service_route(
     classification: IntentClassification, result: ServiceExtraction, messages: list[BaseMessage]
 ) -> dict[str, Any]:
-    """把服务目标映射到固定工具，并核对编号确实来自本轮用户原文。"""
+    """将服务目标映射到固定工具，并清除未出现在本轮原文中的业务编号。
+
+    参数：
+        classification：已核对的意图和置信度，保留在服务语义状态中。
+        result：政策、售后或工单处理目标及候选编号的结构化结果。
+        messages：当前会话消息，用最近用户原文逐字核验完整业务编号。
+
+    返回语义状态、补全问题与固定工具白名单，不执行工具。
+    """
     current_text = _latest_user_text(messages)
     data = result.model_dump()
     goal = data["goal"]
@@ -77,7 +87,16 @@ def _route_request(
     same_turn_order_options: list[str] | None = None,
     refund_context: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """将已核对的意图目标映射为唯一工具权限。"""
+    """按已核对的业务目标选择订单查询、知识、服务或退款处理分支。
+
+    参数：
+        request：当前独立诉求，包含意图、处理目标、实体与澄清信息。
+        messages：会话消息，用于原文核验和订单引用解析。
+        same_turn_order_options：前序诉求本轮已核验的订单选项，供列表选择复用。
+        refund_context：上一条已保存助手消息恢复的退款状态；缺省按无上下文处理。
+
+    返回当前项的状态增量，必要编号或问题不清楚时收回相应工具权限。
+    """
     if request.goal == "other":
         return {"allowed_tools": [], "direct_reply": _FALLBACK_REPLY}
     if request.intent == "refund_return" and request.goal == "create_ticket":
@@ -111,7 +130,13 @@ def _route_request(
 def _structured_messages(
     messages: list[BaseMessage], prompt: str, schema: type[SupportRequests],
 ) -> list[BaseMessage]:
-    """结构化节点只接收会话历史和本阶段 schema，不接收业务工具定义。"""
+    """构造只含阶段提示、结构定义与非系统历史的识别输入，不提供业务工具。
+
+    参数：
+        messages：供识别参考的消息列表，原有系统消息会被移除。
+        prompt：当前结构化识别阶段的受控提示文本。
+        schema：提供 JSON Schema 的结果模型类，用于限制模型输出字段和类型。
+    """
     history = [message for message in messages if not isinstance(message, SystemMessage)]
     instruction = (
         prompt
@@ -121,9 +146,20 @@ def _structured_messages(
     return [SystemMessage(content=instruction), *history]
 
 def make_recognize_intent(json_model: Runnable[LanguageModelInput, BaseMessage]) -> StateNode[SupportState, None]:
-    """绑定非流式 JSON 模型，识别阶段只发送受控进度事件。"""
+    """绑定非流式 JSON 模型，创建有序多诉求识别节点。
+
+    参数：
+        json_model：已绑定 JSON 响应格式的识别模型，不用于向客户端流式输出正文。
+    """
     async def recognize_intent(state: SupportState) -> dict[str, Any]:
-        """先按本轮原话识别；格式异常重试一次，指代不明时再借助历史。"""
+        """先识别本轮原话，格式失败重试一次，必要时借助历史理解指代。
+
+        参数：
+            state：含会话消息及已恢复退款上下文的图状态。
+
+        发送识别进度；超过四项或多诉求缺少可信原话片段时返回固定提示，
+        正常时初始化诉求列表、结果和本轮查询缓存。
+        """
         await adispatch_custom_event(
             "support_progress", {"stage": "recognition", "message": "正在识别您的服务诉求"}
         )
@@ -227,7 +263,14 @@ def make_recognize_intent(json_model: Runnable[LanguageModelInput, BaseMessage])
 
 
 def route_intent(state: SupportState) -> dict[str, Any]:
-    """按模型给出的目标路由；写操作只核对动作原话确实来自本轮用户。"""
+    """复核当前诉求的目标、置信度和操作原话，再授予工具或人工路由权限。
+
+    参数：
+        state：含有序诉求、当前索引、前序结果、查询缓存及退款上下文的图状态。
+
+    返回当前项的状态增量；人工队列变更留待答复保存事务提交，
+    每轮最多尝试一次登记工单，并在切换到非退款办理项时清除退款授权。
+    """
     requests = state.get("requests", [])
     index = state.get("request_index", 0)
     if index >= len(requests):

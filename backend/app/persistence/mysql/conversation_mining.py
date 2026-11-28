@@ -151,12 +151,20 @@ class ExistingChunk:
 
 
 def _normalized_identity(text: str) -> str:
-    """归一化文本后再计算指纹：去掉空白与全角空格，避免排版差异把同一答案判成不同答案。"""
+    """去掉空白及全角空格，返回排版无关的答案比较文本。
+
+    参数：
+        text：需要归一化的答案原文。
+    """
     return "".join(text.split()).replace("\u3000", "")
 
 
 def answer_fingerprint(answer: str) -> str:
-    """答案的稳定指纹，用于跨批次、跨来源判断“答案是否一致”。"""
+    """返回答案规范化后的 SHA-256 指纹，供跨批次、跨来源比较。
+
+    参数：
+        answer：需要比较的答案文本。
+    """
     return sha256(_normalized_identity(answer).encode("utf-8")).hexdigest()
 
 
@@ -165,6 +173,10 @@ def answer_text_equal(left: str, right: str) -> bool:
 
     这是最快也最确定的“同一答案”判定；只有它不成立时才需要回落成语义比较。放在持久化层是为了
     让指纹定义与比较口径共用一处实现，避免两处归一化规则漂移。
+
+    参数：
+        left：第一条待比较答案。
+        right：第二条待比较答案。
     """
     return answer_fingerprint(left) == answer_fingerprint(right)
 
@@ -179,6 +191,11 @@ def batch_signature(conversation_id: str, message_ids: list[str], roles: list[st
     角色参与签名是因为同一批消息里用户消息与答案消息的配对关系决定抽取内容；把答案消息的
     状态从未完成改成完成后，角色序列不变但内容变了，那种情况由 `message_ids` 中新增的
     助手消息 id 覆盖。
+
+    参数：
+        conversation_id：窗口所属会话主键。
+        message_ids：按窗口顺序排列的消息主键列表。
+        roles：与消息主键按位置对应的发送角色列表；签名按 zip 配对，不校验长度。
     """
     digest = sha256()
     digest.update(conversation_id.encode("utf-8"))
@@ -191,12 +208,21 @@ def batch_signature(conversation_id: str, message_ids: list[str], roles: list[st
 
 
 def candidate_key(batch_signature_value: str, index: int) -> str:
-    """候选的稳定幂等键：批次签名 + 候选在该批次输出中的序号。"""
+    """由批次签名及候选序号生成稳定幂等键。
+
+    参数：
+        batch_signature_value：当前抽取窗口的稳定批次签名。
+        index：候选在该批次输出中的序号。
+    """
     return sha256(f"{batch_signature_value}\n{index}".encode("utf-8")).hexdigest()
 
 
 def _to_message_row(message: Message) -> MiningMessageRow:
-    """把 ORM 消息转成普通数据对象，避免 ORM 实例离开 Session。"""
+    """把 ORM 消息转成普通数据对象，避免 ORM 实例离开 Session。
+
+    参数：
+        message：当前会话读取的消息实体。
+    """
     return MiningMessageRow(
         message_id=message.id,
         conversation_id=message.conversation_id,
@@ -212,6 +238,9 @@ def list_conversations_with_trusted_messages(limit: int) -> list[str]:
 
     已处理完的会话必须退出前 `limit` 名额，否则会话上限较小时，后面的会话会被永久饿死。
     只看可信答案，末尾尚未得到答复的用户消息留待下一轮有答案后再处理。
+
+    参数：
+        limit：本次最多返回的会话数量，直接用于 SQL LIMIT。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -249,6 +278,11 @@ def list_trusted_messages(
     把它们当依据会把半截回答变成“知识”。
 
     `after` 是续跑锚点（不含），由上一次已入库批次的时间给出；为空表示从头读取。
+
+    参数：
+        conversation_id：需要读取可信用户与回答消息的会话主键。
+        after：续跑时间锚点，只返回严格晚于该时刻的消息；None 从头读取。
+        limit：本次最多读取的消息条数。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -273,6 +307,9 @@ def get_conversation_user_id(conversation_id: str) -> str | None:
 
     会话归属是知识来源的一部分（同一个人在同一会话里的多轮追问需要合并成一个上下文），但正式
     知识里不保存用户标识——用户身份只在抽取时用于理解对话，不写入暂存表与知识库。
+
+    参数：
+        conversation_id：需要查询用户归属的会话主键。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -290,6 +327,9 @@ def last_terminal_message_at(conversation_id: str) -> datetime | None:
 
     被取代（`superseded`）或失败（`failed`）的批次不计入：它们没有产生结论，若用来推进锚点，
     那部分消息会被永久跳过。
+
+    参数：
+        conversation_id：需要查询 promoted、skipped 批次时间上界的会话主键。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -317,6 +357,14 @@ def create_batch_if_absent(
 
     `run_id` 在认领时写入而不是这里：只有真正被调用了模型的批次才属于本轮，这样“本轮抽取出的
     候选”与“本轮实际处理过的窗口”始终保持一致。
+
+    参数：
+        conversation_id：新抽取窗口所属会话主键。
+        signature：由窗口消息序列生成的稳定签名，受数据库唯一键约束。
+        message_ids：窗口包含的有序消息主键列表。
+        first_message_at：窗口第一条消息时间。
+        last_message_at：窗口最后一条消息时间，终结后用于续跑锚点。
+        turn_count：窗口内完整问答轮次数量，须满足表约束。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -350,6 +398,10 @@ def claim_pending_batches(run_id: str, *, limit: int = CLAIM_BATCH_LIMIT) -> lis
 
     `failed` 状态的批次由下一轮重新认领；同一轮失败后不会反复认领并耗尽批次预算。
     错误信息在下次认领时覆盖。
+
+    参数：
+        run_id：本次运行标识，同时写入批次运行归属与认领人字段。
+        limit：本批最多认领数量，实际至少按一条请求。
     """
     factory = get_session_factory()
     now = utc_now_naive()
@@ -390,7 +442,11 @@ def claim_pending_batches(run_id: str, *, limit: int = CLAIM_BATCH_LIMIT) -> lis
 
 
 def _to_batch_row(batch: ConversationMiningBatch) -> MiningBatchRow:
-    """把 ORM 批次转成普通数据对象，允许在 Session 关闭后继续使用。"""
+    """把 ORM 批次转成普通快照，允许在 Session 关闭后继续使用。
+
+    参数：
+        batch：当前数据库会话中的抽取批次实体。
+    """
     return MiningBatchRow(
         id=batch.id,
         batch_signature=batch.batch_signature,
@@ -423,7 +479,12 @@ def reset_stale_extracting_batches() -> int:
 
 
 def mark_batch_extracted(batch_id: str, *, candidate_count: int) -> None:
-    """把批次标记为已抽取，并记录写入的候选条数。"""
+    """短事务标记批次为 extracted，保存候选数、抽取时间并清空错误。
+
+    参数：
+        batch_id：需要更新的抽取批次主键。
+        candidate_count：本次抽取写入的候选条数。
+    """
     factory = get_session_factory()
     with factory() as session:
         with session.begin():
@@ -440,7 +501,12 @@ def mark_batch_extracted(batch_id: str, *, candidate_count: int) -> None:
 
 
 def mark_batch_failed(batch_id: str, error_message: str) -> None:
-    """把批次标记为失败并保留错误信息；错误信息截断到列长度以内。"""
+    """短事务标记批次为 failed 并清空认领人，留待后续运行重试。
+
+    参数：
+        batch_id：失败的抽取批次主键。
+        error_message：失败原因，仅保存前 500 字符。
+    """
     factory = get_session_factory()
     with factory() as session:
         with session.begin():
@@ -461,6 +527,10 @@ def mark_batch_skipped(batch_id: str, reason: str) -> None:
     与 `failed` 的区别是语义：`failed` 表示这次调用没成功、下次要重试；`skipped` 表示无论重试
     多少次都抽不出来（单轮问答自身超过模型可读长度），因此它计入已处理窗口并让续跑锚点前进，
     避免同一段超长历史被反复读取。原因保留在 `error_message` 里供人工拆分后重跑。
+
+    参数：
+        batch_id：结构上无法抽取的批次主键。
+        reason：跳过原因，仅保存前 500 字符。
     """
     factory = get_session_factory()
     with factory() as session:
@@ -481,6 +551,9 @@ def upsert_candidates(drafts: list[CandidateDraft]) -> int:
 
     重复抽取同一批次时，候选键相同则更新内容与状态，不新增行；这样“重跑”既不会产生重复暂存
     记录，也能刷新被拒原因（例如调整校验规则后原因变化）。
+
+    参数：
+        drafts：已完成抽取校验的候选草稿列表，含来源、正文、证据与候选状态。
     """
     if not drafts:
         return 0
@@ -612,7 +685,11 @@ def mark_extracted_batches_ready() -> int:
 
 
 def mark_batch_promoted(batch_id: str) -> None:
-    """把批次标记为已入库；这同时是续跑锚点向前推进的依据。"""
+    """短事务标记批次为 promoted，清除认领人并保存入库时间，用于推进续跑锚点。
+
+    参数：
+        batch_id：已得出正式入库结论的批次主键。
+    """
     factory = get_session_factory()
     with factory() as session:
         with session.begin():
@@ -637,6 +714,11 @@ def mark_candidates_decided(
 
     `rejected` 的元素是 (候选主键, 拒绝原因)；`chunk_id_by_candidate` 把入库候选映射到最终
     生成的 knowledge_chunks 主键，用于从知识反查抽取来源。
+
+    参数：
+        promoted_ids：需要标记为 promoted 的候选主键列表。
+        rejected：需要标记为 rejected 的候选主键与拒绝原因元组列表。
+        chunk_id_by_candidate：可选候选主键到正式知识块主键的映射，缺失项保存为空关联。
     """
     if not promoted_ids and not rejected:
         return
@@ -764,7 +846,11 @@ def count_candidates_by_status() -> dict[str, int]:
 
 
 def count_run_candidates_by_status(run_id: str) -> dict[str, int]:
-    """统计某次运行的候选在各状态下的数量，用于运行结束时的自检输出。"""
+    """统计指定运行关联候选的各状态数量，返回状态到数量的字典。
+
+    参数：
+        run_id：通过候选所属批次限定的任务运行标识。
+    """
     factory = get_session_factory()
     with factory() as session:
         rows = session.execute(
@@ -791,6 +877,11 @@ def list_candidates_for_review(
 
     只读接口。返回字典序列而不是 ORM 对象，调用方在查询结束后不再持有 Session。来源消息标识
     一并返回，便于从候选直接回到对话原文核对依据。
+
+    参数：
+        status：精确匹配的候选状态，默认查看 rejected 候选。
+        limit：本次返回条数上限，实际至少按一条请求。
+        run_id：可选运行标识；非空时只读取该运行批次的候选。
     """
     factory = get_session_factory()
     with factory() as session:

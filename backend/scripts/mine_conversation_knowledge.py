@@ -50,7 +50,11 @@ from app.services.rag.runtime_control import (
 
 
 def _print_json(payload: object) -> None:
-    """以稳定的 UTF-8 JSON 输出结果，便于人工核对或重定向保存。"""
+    """以稳定的 UTF-8 JSON 输出结果，便于人工核对或重定向保存。
+
+    参数：
+        payload：待输出的任务结果或状态统计，特殊类型转换为字符串。
+    """
     print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
@@ -70,11 +74,21 @@ def _run_one_round(*, staging_only: bool, reset_stale: bool, verbose: bool) -> d
 
     返回可序列化的统计，供单次模式直接输出，也供定时模式逐轮打印。`reset_stale` 为真时先把上次
     中断留下的 `extracting` 批次放回 `pending`，这是“从上次中断处继续”的开关。
+
+    参数：
+        staging_only：是否只抽取并暂存，禁止后续去重、正式入库与向量化。
+        reset_stale：是否在本轮前重置遗留的 extracting 批次以便续跑。
+        verbose：是否打印流水线逐批进度。
     """
     stale_reset = staging_repo.reset_stale_extracting_batches() if reset_stale else 0
     client = ConversationExtractionClient()
 
     def progress(message: str) -> None:
+        """根据本轮详细输出开关打印流水线进度。
+
+        参数：
+            message：抽取或入库流程提供的进度说明。
+        """
         if verbose:
             print(f"  {message}")
 
@@ -98,7 +112,13 @@ def _run_one_round(*, staging_only: bool, reset_stale: bool, verbose: bool) -> d
 
 
 def _run_once(args: argparse.Namespace) -> int:
-    """手动运行一次，使用与定时模式相同的实例锁保护完整抽取与入库流程。"""
+    """手动运行一轮，使用实例锁保护完整流程并输出结果。
+
+    参数：
+        args：解析后的暂存、续跑、日志与锁文件选项。
+
+    配置缺失返回 2，完整完成返回 0，仍有遗留返回 1；退出流程时释放锁。
+    """
     if not _check_llm_configured():
         return 2
     lock_path = Path(args.lock_file).expanduser() if args.lock_file else default_lock_path()
@@ -123,6 +143,9 @@ def _run_scheduled(args: argparse.Namespace) -> int:
 
     每轮结束才等待，等待期间不持有任何数据库连接；轮次之间互相独立，因此某一轮失败不会中断后续
     轮次。收到 `Ctrl+C` 时停止循环并正常退出。
+
+    参数：
+        args：周期、暂存模式、续跑开关、日志、锁路径及异常堆栈选项。
     """
     if not _check_llm_configured():
         return 2
@@ -171,7 +194,13 @@ def _run_scheduled(args: argparse.Namespace) -> int:
 
 
 def _run_stats(args: argparse.Namespace) -> int:
-    """输出批次与候选的状态统计，不调用模型、不写任何数据。"""
+    """输出批次与候选状态统计，不调用模型、不写数据。
+
+    参数：
+        args：统一分发传入的命令行参数，本动作不读取其中字段。
+
+    存在待处理批次或候选返回 1，否则返回 0。
+    """
     payload = {
         "command": "stats",
         "batches_by_status": staging_repo.count_batches_by_status(),
@@ -195,6 +224,11 @@ def _run_list_rejected(args: argparse.Namespace) -> int:
     """列出留待处理的候选及其原因，供人工复核。
 
     只读；用于确认“哪些候选没有进入正式知识库以及为什么”。
+
+    参数：
+        args：status 筛选候选状态，limit 限制数量，run_id 限定运行批次。
+
+    输出候选列表并返回 0。
     """
     rows = staging_repo.list_candidates_for_review(
         status=args.status, limit=args.limit, run_id=args.run_id
@@ -205,7 +239,7 @@ def _run_list_rejected(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造命令行解析器。"""
+    """构造并返回单次、定时、统计与候选查询命令的参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="python -m scripts.mine_conversation_knowledge",
         description="对话挖掘：历史客服对话 -> 分批 LLM 抽取 -> 暂存 -> 整体去重 -> knowledge_chunks -> Milvus。",
@@ -275,6 +309,11 @@ def _resolve_handler(args: argparse.Namespace):
     * 写了子命令就用子命令的处理器；
     * 只写了 `--interval` 按定时模式运行，因为“周期”只有在常驻运行时才有意义；
     * 什么都没写就是“手动运行一次”，这是最常用的用法。
+
+    参数：
+        args：解析后的命令行参数，包含可选处理器与定时间隔。
+
+    返回对应动作函数，不执行任务。
     """
     handler = getattr(args, "handler", None)
     if handler is not None:
@@ -289,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
 
     退出码约定：0 本轮工作完整结束，1 还有遗留（批次上限、抽取失败或存在待处理候选），
     2 配置或外部服务出错，3 已有实例在运行，130 收到中断。
+
+    参数：
+        argv：待解析的命令行参数；为 None 时读取当前进程参数。
     """
     parser = build_parser()
     args = parser.parse_args(argv)

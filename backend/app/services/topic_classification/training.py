@@ -10,7 +10,23 @@ from .evaluation import metrics
 
 
 def train(dataset: dict, *, base_dir: str, provenance_path: str, artifact_dir: str, epochs=3, batch_size=16, learning_rate=2e-5, max_length=256, device='cpu', seed=42, data_mode: str = HUMAN_REVIEWED) -> dict:
-    """provenance必须人工核查本地来源/许可/revision，绝不下载替代基座。"""
+    """核验本地基座来源后全参数训练，仅用验证集选权重及全局阈值。
+
+    参数：
+        dataset：带审核、分组切分和内容指纹的训练数据集。
+        base_dir：本地预训练中文编码器目录，不允许自动下载替代基座。
+        provenance_path：经人工核查的来源、许可、版本及文件校验值声明路径。
+        artifact_dir：保存最佳权重、分词器和元数据的新目录，不允许覆盖。
+        epochs：训练轮数，必须为正数。
+        batch_size：训练与验证每批样本数，必须为正数。
+        learning_rate：AdamW 学习率，必须为有限正数。
+        max_length：分词截断长度，必须为正数。
+        device：模型与张量使用的计算设备。
+        seed：初始化及逐轮打乱的随机种子。
+        data_mode：授权使用的人工审核或合成实验数据模式。
+
+    返回写入磁盘的训练元数据；测试集不参与权重选择或阈值校准。
+    """
     import math
     if epochs < 1 or batch_size < 1 or max_length < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError('positive epochs/batch_size/max_length/learning_rate required')
@@ -50,6 +66,11 @@ def train(dataset: dict, *, base_dir: str, provenance_path: str, artifact_dir: s
         parameter.requires_grad_(True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     def targets(rows):
+        """按固定标签顺序生成当前设备上的多热训练目标。
+
+        参数：
+            rows：当前批次含 labels 字段的样本记录。
+        """
         return torch.tensor([[float(k in r['labels']) for k in LABEL_IDS] for r in rows], device=device)
     y = targets(train_rows)
     positives = y.sum(0)

@@ -18,17 +18,30 @@ class EvaluationCancelled(Exception):
 
 
 def checkpoint_path(mode: str) -> Path:
+    """返回指定评估模式的本地恢复记录路径，不创建目录。
+
+    参数：
+        mode：评估模式，调用方使用 offline 或 online。
+    """
     return BACKEND_DIR / ".tmp" / "rag-evaluations" / f"{mode}.json"
 
 
 def report_path(mode: str) -> Path:
-    """与网页两种评估各自的正式报告路径保持一致。"""
+    """返回与网页评估模式对应的正式报告路径。
+
+    参数：
+        mode：评估模式；online 选择工作流报告，其余值选择离线检索报告。
+    """
     return BACKEND_DIR / "evals" / "reports" / (
         "customer_workflow_v2.json" if mode == "online" else "customer_rag_v2.json")
 
 
 def read_checkpoint(mode: str) -> dict[str, Any] | None:
-    """仅读固定模式文件；损坏记录不可恢复，也不能静默冒充没有进度。"""
+    """读取并校验恢复记录；不存在返回 None，损坏时抛出配置异常。
+
+    参数：
+        mode：待读取的评估模式，须与记录内的 mode 一致。
+    """
     path = checkpoint_path(mode)
     if not path.exists():
         return None
@@ -55,7 +68,11 @@ def read_checkpoint(mode: str) -> dict[str, Any] | None:
 
 
 def save_checkpoint(checkpoint: dict[str, Any]) -> None:
-    """复用报告原子替换；调用方持有控制台锁，只有写成功才可公开完成计数。"""
+    """原子保存恢复记录；调用方持有控制台锁，写成功后才可公开完成计数。
+
+    参数：
+        checkpoint：包含 mode、运行标识、状态及已完成执行单元的恢复记录。
+    """
     from evals.run_customer_rag import write_report
     write_report(checkpoint, checkpoint_path(checkpoint["mode"]))
 
@@ -66,6 +83,11 @@ def configuration_version(mode: str, *, dataset: Path | None = None,
 
     地址仅参与哈希，不保存地址或 API key；源码变化拒绝混用旧执行单元。
     严格 MySQL/Milvus 快照校验由实际恢复线程执行。
+
+    参数：
+        mode：评估模式，决定默认题集及参与版本计算的源码范围。
+        dataset：待计算内容哈希的题集文件；未提供时按模式选择内置题集。
+        options：参与兼容判断的额外评估选项；未提供时使用空字典。
     """
     dataset = dataset or BACKEND_DIR / "evals" / ("customer_workflow_v2.jsonl" if mode == "online" else "customer_rag_v1.jsonl")
     rag_names = ("embedding_base_url", "embedding_model", "embedding_dimension", "embedding_max_seq_tokens",

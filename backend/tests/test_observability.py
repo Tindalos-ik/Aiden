@@ -1,4 +1,4 @@
-"""观测统计边界回归，不连接模型、业务数据库或 Langfuse。"""
+"""验证观测控制台的用量、费用、分页、隐私投影与追踪统计边界；不连接模型、业务数据库或 Langfuse。"""
 from unittest.mock import patch
 
 import httpx
@@ -7,6 +7,13 @@ from app.services.observability import console as c
 
 
 def generation(oid, bucket='cost_intent_order', **fields):
+    """构造生成观测记录，显式用量默认附带供应商来源标记。
+
+    参数：
+        oid：观测记录标识，用于去重和追踪明细断言。
+        bucket：观测名称，默认归属于订单意图费用桶。
+        fields：覆盖默认记录的字段，可注入用量、费用、时间或元数据边界。
+    """
     if 'usageDetails' in fields:
         fields.setdefault('metadata', {'aiden_usage_source': 'provider',
                                        'aiden_provider_usage': fields['usageDetails']})
@@ -15,6 +22,7 @@ def generation(oid, bucket='cost_intent_order', **fields):
 
 
 def test_missing_usage_zero_and_per_field_coverage():
+    """验证缺失用量不当作零，逐字段覆盖率独立计算，未验证历史用量不计入。"""
     rows = [generation('missing'), generation('zero', usageDetails={'input': 0, 'output': 0, 'total': 0}),
             generation('partial', usageDetails={'input': 4})]
     value = c.tokens(rows)
@@ -26,6 +34,7 @@ def test_missing_usage_zero_and_per_field_coverage():
 
 
 def test_cost_only_resolved_details_currency_and_zero():
+    """验证费用只取已解析字段，明确零值保留，并按币种分别判断完整程度。"""
     rows = [generation('missing', calculatedTotalCost=999), generation('zero', costDetails={'total': 0}),
             generation('eur', costDetails={'total': 2}, currency='EUR')]
     by_currency = {v['currency']: v for v in c.costs(rows)}
@@ -49,6 +58,7 @@ def test_cost_only_resolved_details_currency_and_zero():
 
 
 def test_root_status_missing_and_child_failure():
+    """验证根完成状态未知时不推断成功，子节点失败不覆盖显式根状态及在线来源。"""
     root = {'id': 'root', 'type': 'CHAIN', 'name': 'aiden_support', 'isRootObservation': True,
             'endTime': '2026-10-01T00:01:00Z', 'level': 'DEFAULT'}
     child = generation('child', parentObservationId='root', level='ERROR')
@@ -61,16 +71,35 @@ def test_root_status_missing_and_child_failure():
 
 
 def test_cursor_deduplication_and_explicit_truncation():
+    """验证游标分页按观测标识去重，达到读取上限时明确返回截断状态。"""
     responses = [httpx.Response(200, json={'data': [generation('a')], 'meta': {'cursor': 'next'}}),
                  httpx.Response(200, json={'data': [generation('a'), generation('b')], 'meta': {}})]
     class Client:
+        """依次返回两页重叠观测的 HTTP 客户端替身。"""
         def __init__(self, **kwargs):
+            """初始化分页调用计数。
+
+            参数：
+                kwargs：真实客户端构造选项，本替身不使用。
+            """
             self.calls = 0
         def __enter__(self):
+            """返回客户端自身供上下文请求使用。"""
             return self
         def __exit__(self, *args):
+            """结束客户端上下文，不处理异常。
+
+            参数：
+                args：上下文退出时提供的异常类型、异常对象及回溯。
+            """
             pass
         def get(self, url, params):
+            """返回下一页预设响应并递增请求计数。
+
+            参数：
+                url：读取器请求的观测接口地址，本替身不发起网络请求。
+                params：请求携带的分页及筛选参数，本替身按调用顺序响应。
+            """
             response = responses[self.calls]
             response.request = httpx.Request('GET', 'https://example.invalid')
             self.calls += 1
@@ -83,6 +112,7 @@ def test_cursor_deduplication_and_explicit_truncation():
 
 
 def test_multi_intent_request_keeps_shared_generation_once():
+    """验证按意图选择请求后仍完整统计整条追踪，共享分类调用只归属一次。"""
     root = {'id': 'root', 'traceId': 'trace', 'type': 'CHAIN', 'name': 'aiden_support',
             'isRootObservation': True, 'metadata': {'aiden_source': 'online'}}
     rows = [root, generation('shared', 'cost_bucket_intent_classification', costDetails={'total': 1}),
@@ -99,15 +129,34 @@ def test_multi_intent_request_keeps_shared_generation_once():
 
 
 def test_availability_without_fake_fallback():
+    """验证未配置、鉴权、接口不支持和连接失败均有明确状态，不伪造回退数据或泄密。"""
     class Client:
+        """模拟鉴权、接口及连接错误的客户端。"""
         code = 401
         def __init__(self, **kwargs):
+            """接受真实客户端构造参数，不建立网络连接。
+
+            参数：
+                kwargs：客户端连接及认证配置，本替身不使用。
+            """
             pass
         def __enter__(self):
+            """返回当前客户端替身。"""
             return self
         def __exit__(self, *args):
+            """退出客户端上下文，不吞掉异常。
+
+            参数：
+                args：退出时的异常类型、异常对象及回溯。
+            """
             pass
         def get(self, url, params):
+            """按类属性返回 HTTP 错误，或抛出含私密文本的连接错误。
+
+            参数：
+                url：读取器请求的地址，本替身不访问。
+                params：请求查询参数，本替身不解析。
+            """
             if self.code == 0:
                 raise httpx.ConnectError('private upstream secret')
             return httpx.Response(self.code, json={}, request=httpx.Request('GET', 'https://example.invalid'))
@@ -124,6 +173,7 @@ def test_availability_without_fake_fallback():
 
 
 def test_real_graph_root_not_trace_wrapper_and_missing_parent():
+    """验证选择真实图根而非追踪包装，并在截断明细中报告缺失父节点。"""
     wrapper = {'id': 'wrapper', 'traceId': 'trace', 'name': 'aiden_support', 'isRootObservation': True}
     root = {'id': 'graph', 'traceId': 'trace', 'name': 'aiden_support', 'parentObservationId': 'wrapper',
             'metadata': {'is_langchain_root': True}, 'startTime': '2026-10-01T00:00:00Z',
@@ -136,6 +186,7 @@ def test_real_graph_root_not_trace_wrapper_and_missing_parent():
 
 
 def test_provider_response_metadata_preserves_missing_and_confirmed_zero():
+    """验证供应商回调保留明确的零值和部分字段，不补造缺失的总用量。"""
     from types import SimpleNamespace
     from app.services.observability.callback import SupportCallbackHandler
     from langfuse.langchain import CallbackHandler
@@ -155,6 +206,7 @@ def test_provider_response_metadata_preserves_missing_and_confirmed_zero():
 
 
 def test_detail_projection_never_exposes_payload_or_arbitrary_metadata():
+    """验证明细投影隐藏正文、任意元数据及上游错误原文，仅暴露白名单统计字段。"""
     row = generation('safe-id', name='sensitive unknown name', input='sensitive input',
                      output='sensitive output', prompt='sensitive prompt',
                      statusMessage='sensitive upstream error', level='ERROR',
@@ -170,6 +222,7 @@ def test_detail_projection_never_exposes_payload_or_arbitrary_metadata():
 
 
 def test_latest_record_follows_matched_scope_not_read_batch():
+    """验证最新记录时间依据匹配范围计算，无匹配筛选返回空结果及空时间。"""
     root = {'id': 'root', 'traceId': 'trace', 'type': 'CHAIN', 'name': 'aiden_support',
             'isRootObservation': True, 'startTime': '2026-10-01T00:00:00Z',
             'metadata': {'aiden_source': 'online'}}
@@ -186,6 +239,7 @@ def test_latest_record_follows_matched_scope_not_read_batch():
 
 
 def test_generation_token_trend_preserves_verified_usage_and_shared_bucket():
+    """验证用量趋势按日期、模型和费用桶汇总，保留共享桶及未知字段并与总计一致。"""
     root = {'id': 'root', 'traceId': 'trace', 'type': 'CHAIN', 'name': 'aiden_support',
             'isRootObservation': True, 'startTime': '2026-10-01T23:59:00Z',
             'metadata': {'aiden_source': 'online'}}
@@ -225,6 +279,7 @@ def test_generation_token_trend_preserves_verified_usage_and_shared_bucket():
 
 
 def test_employee_insights_cover_whole_selection_and_traceable_slow_items():
+    """验证员工概览覆盖全部选择范围而非分页，慢请求及慢步骤可追溯且最多各五项。"""
     rows = []
     for index in range(7):
         tid = f'trace-{index}'
@@ -254,6 +309,7 @@ def test_employee_insights_cover_whole_selection_and_traceable_slow_items():
 
 
 def test_data_quality_missing_historical_partial_and_malformed_values():
+    """验证数据质量区分缺失、未验证历史、部分供应商字段和畸形数据，保留有效零值。"""
     rows = [generation('missing', usageDetails=None, costDetails='invalid', metadata={}),
             generation('history', usageDetails={'total': 4}, metadata={}, costDetails={'total': 0}),
             generation('verified', usageDetails={'input': 0, 'output': 0, 'total': 0}),
@@ -270,6 +326,7 @@ def test_data_quality_missing_historical_partial_and_malformed_values():
 
 
 def test_empty_reason_distinguishes_range_source_and_filters():
+    """验证空结果原因分别识别无观测、来源排除和筛选排除，并报告对应覆盖数量。"""
     root = {'id': 'root', 'traceId': 'trace', 'name': 'aiden_support',
             'metadata': {'aiden_source': 'online'}}
     other = {'id': 'other', 'traceId': 'other', 'name': 'aiden_support',
@@ -291,15 +348,34 @@ def test_empty_reason_distinguishes_range_source_and_filters():
 
 
 def test_invalid_cursor_contract_rejects_partial_batch():
+    """验证分页元数据或游标类型非法时拒绝整批数据，不返回貌似完整的部分结果。"""
     class Client:
+        """返回可变非法分页元数据的客户端替身。"""
         meta = None
         def __init__(self, **kwargs):
+            """接收客户端构造选项，不访问真实服务。
+
+            参数：
+                kwargs：读取器传入的 HTTP 客户端选项，本替身忽略。
+            """
             pass
         def __enter__(self):
+            """返回客户端自身。"""
             return self
         def __exit__(self, *args):
+            """退出请求上下文，不额外处理异常。
+
+            参数：
+                args：上下文退出提供的异常类型、异常对象及回溯。
+            """
             pass
         def get(self, url, params):
+            """返回带当前非法分页元数据和固定观测的成功响应。
+
+            参数：
+                url：被请求的观测地址，本替身不访问。
+                params：分页请求参数，本替身不解析。
+            """
             return httpx.Response(200, json={'data': [generation('a')], 'meta': self.meta},
                                   request=httpx.Request('GET', 'https://example.invalid'))
     with patch.object(c.settings, 'langfuse_enabled', True), patch.object(c.httpx, 'Client', Client):
@@ -309,6 +385,7 @@ def test_invalid_cursor_contract_rejects_partial_batch():
 
 
 def test_v2_documented_total_cost_fallback_without_double_counting():
+    """验证 v2 总费用仅在明确总额缺失时补用，不累加分项或覆盖明确零值。"""
     rows = [generation('fallback', costDetails={'input': 1, 'output': 2}, totalCost=3),
             generation('priority', costDetails={'total': 0}, totalCost=999),
             generation('missing', costDetails={'input': 1, 'output': 2})]
@@ -328,6 +405,7 @@ def test_v2_documented_total_cost_fallback_without_double_counting():
 
 
 def test_documented_v2_total_is_usd_not_relabelled_by_currency_field():
+    """验证 v2 总额固定按美元计费，不被任意币种字段重标，分维度汇总保持一致。"""
     rows = [generation('v2-usd', totalCost=2, currency='EUR'),
             generation('explicit-eur', costDetails={'total': 3}, currency='EUR'),
             generation('zero-usd', totalCost=0, costCurrency='EUR')]
@@ -347,6 +425,7 @@ def test_documented_v2_total_is_usd_not_relabelled_by_currency_field():
 
 
 def test_partial_provider_fields_never_claim_complete_usage_and_truncated_empty_is_unknown():
+    """验证部分供应商字段不声称总用量完整，截断后筛选为空也不武断给出空原因。"""
     row = generation('partial', usageDetails={'input': 0, 'output': 2})
     quality = c.data_quality([row])
     usage = c.tokens([row])
@@ -364,6 +443,7 @@ def test_partial_provider_fields_never_claim_complete_usage_and_truncated_empty_
 
 
 def test_slow_steps_exclude_real_graph_and_wrapper_containers_not_nested_steps():
+    """验证慢步骤排除图根及包装容器，但保留嵌套链节点和模型生成节点。"""
     timing = {'traceId': 'trace', 'startTime': '2026-10-01T00:00:00Z',
               'endTime': '2026-10-01T00:00:10Z'}
     wrapper = {'id': 'wrapper', 'name': 'aiden_support', 'isRootObservation': True, **timing}
@@ -382,6 +462,7 @@ def test_slow_steps_exclude_real_graph_and_wrapper_containers_not_nested_steps()
 
 
 def test_rootless_record_group_is_not_confirmed_processing_or_slow_request():
+    """验证缺少根节点的记录组状态和请求耗时保持未知，但仍可呈现观测步骤耗时。"""
     row = generation('history', parentObservationId='outside-window',
                      startTime='2026-10-01T00:00:00Z', endTime='2026-10-01T00:00:02Z',
                      usageDetails={'total': 5}, metadata={})
@@ -398,6 +479,7 @@ def test_rootless_record_group_is_not_confirmed_processing_or_slow_request():
 
 
 def test_usage_insights_require_verified_totals_even_when_all_costs_missing():
+    """验证用量洞察只依据经过验证的总量，忽略巨大历史值并保留明确零值的模型。"""
     high_model, low_model, unknown_model, zero_model = (
         'verified-high-model', 'verified-low-model', 'unverified-large-model', 'verified-zero-model')
     high = generation('high', 'cost_bucket_intent_classification',

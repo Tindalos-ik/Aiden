@@ -39,6 +39,11 @@ class RetrievalError(RuntimeError):
     """受控的检索失败阶段；底层细节只保留在异常链，不进入浏览器文案。"""
 
     def __init__(self, stage: Literal["embedding", "milvus", "rerank"]) -> None:
+        """记录失败阶段，并选择供上层展示的固定错误文案。
+
+        参数：
+            stage：失败发生于向量生成、Milvus 访问或重排模型处理的阶段标识。
+        """
         self.stage = stage
         super().__init__({
             "embedding": "生成问题向量失败。",
@@ -69,14 +74,22 @@ class SemanticKnowledgeHit:
 
 
 def normalize_query(question: str) -> str:
-    """去除口语末尾语气词与多余空白，保留实体、否定词和业务条件。"""
+    """清理口语前后缀与多余空白；清理后为空时返回原问题的去空白结果。
+
+    参数：
+        question：用户原始问题，不在此处改写实体、否定条件或业务同义词。
+    """
     normalized = _FILLER_PREFIX.sub("", _SPACE.sub(" ", question).strip())
     normalized = _FILLER_SUFFIX.sub("", normalized).strip()
     return normalized or question.strip()
 
 
 def expand_retrieval_query(question: str) -> str:
-    """给 BM25 查询附加少量业务同义词；dense 仍只编码归一化问题。"""
+    """按固定词表给 BM25 查询追加去重后的业务同义词，不修改 dense 查询。
+
+    参数：
+        question：已经归一化的检索问题，原文始终保留在返回文本开头。
+    """
     terms = [canonical for colloquial, canonical in _SYNONYMS.items()
              if colloquial in question and canonical not in question]
     return " ".join([question, *dict.fromkeys(terms)])
@@ -86,7 +99,15 @@ def _scalar_filter(
     *, category: str | None, source_type: str | None, source_id: str | None,
     content_type: str | None, is_key_clause: bool | None,
 ) -> str:
-    """只允许固定标量列；值用 JSON 引号编码，避免用户文本进入 Milvus 表达式。"""
+    """拼接固定标量字段的等值过滤式；None 项省略，值使用 JSON 编码。
+
+    参数：
+        category：限定知识业务分类，None 表示不限制。
+        source_type：限定知识来源类型，None 表示不限制。
+        source_id：限定来源记录标识，None 表示不限制。
+        content_type：限定正文、表格或代码等内容类型，None 表示不限制。
+        is_key_clause：限定关键条款标记，False 也会生成过滤条件。
+    """
     values = {
         "category": category, "source_type": source_type,
         "source_id": source_id, "content_type": content_type,
@@ -100,7 +121,11 @@ def _scalar_filter(
 
 @lru_cache(maxsize=2)
 def _load_reranker(model_name: str):
-    """按进程缓存模型，避免每次在线查询重新加载权重。"""
+    """加载并缓存最多两个重排模型；缺少 FlagEmbedding 时抛 RetrievalError。
+
+    参数：
+        model_name：FlagReranker 接受的模型名称或本地模型路径，同时作为缓存键。
+    """
     try:
         from FlagEmbedding import FlagReranker
     except ImportError as exc:
@@ -109,7 +134,14 @@ def _load_reranker(model_name: str):
 
 
 def _rerank(question: str, chunks: list[KnowledgeChunkRow]) -> list[float]:
-    """使用 MySQL 权威正文计算 pair 分数，并将 logit 映射到 0..1。"""
+    """按 MySQL 正文计算成对相关性分数，依输入顺序返回 sigmoid 分数。
+
+    模型调用失败或返回条数不符时抛 RetrievalError；空候选直接返回空列表。
+
+    参数：
+        question：归一化后的用户问题，作为每个问题与知识文本对的第一项。
+        chunks：通过有效性校验的知识块，使用其分类、问法和答案参与重排。
+    """
     if not chunks:
         return []
     pairs = [
@@ -161,6 +193,23 @@ def semantic_search(
     RAG_RERANK_LIMIT（默认 10）。
     所有可选标量过滤均为精确匹配，在 Milvus 每一路召回前生效；collection 可显式
     覆盖 MILVUS_KNOWLEDGE_COLLECTION，便于迁移验收和隔离评估。
+
+    返回结果已经 MySQL 校验；过期向量被过滤后不额外补召回。未知策略抛 ValueError，
+    向量服务、Milvus 或重排失败按阶段抛 RetrievalError，不返回伪装的空命中。
+
+    参数：
+        question：待检索的用户问题；归一化后为空时直接返回空列表。
+        limit：最终返回条数上限；None 使用配置，非正数直接返回空列表。
+        candidate_limit：每路召回候选数量；None 使用配置，实际至少覆盖最终结果上限。
+        strategy：dense、bm25、hybrid 或 hybrid_rerank；None 使用在线策略配置。
+        category：召回前精确匹配的业务分类；None 不限制。
+        source_type：召回前精确匹配的来源类型；None 不限制。
+        source_id：召回前精确匹配的来源记录标识；None 不限制。
+        content_type：召回前精确匹配的内容类型；None 不限制。
+        is_key_clause：召回前精确匹配的关键条款标记；None 不限制。
+        collection：显式 Milvus 集合名；与注入 store 的集合不一致时视为 Milvus 阶段失败。
+        store：可注入的知识向量存储；省略时按集合及配置维度创建。
+        client：可注入的向量客户端，其期望维度用于存储初始化；纯 BM25 不调用向量生成。
     """
     normalized = normalize_query(question)
     if not normalized:

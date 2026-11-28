@@ -1,3 +1,5 @@
+"""解析服务端订单候选列表，复核用户选择，并生成不推测商品内容的订单摘要。"""
+
 import json
 import re
 from typing import Any
@@ -20,7 +22,11 @@ _ORDER_LIST_ENTRY_PATTERN = re.compile(r"([1-9]\d*)\. (.+)")
 _ORDER_LIST_PRODUCT_LIMIT = 3
 
 def _parse_order_list(content: str) -> list[str] | None:
-    """只接受本服务端固定格式的最近订单列表，避免把任意助手文字当成选择授权。"""
+    """解析服务端固定格式列表，格式、序号或编号不合法时返回 None。
+
+    参数：
+        content：助手答复正文，可含多诉求分段标题，也兼容旧版无商品摘要的列表。
+    """
     lines = content.splitlines()
     embedded = next((
         index for index, line in enumerate(lines)
@@ -67,7 +73,11 @@ def _parse_order_list(content: str) -> list[str] | None:
     return order_nos
 
 def _previous_order_list(messages: list[BaseMessage]) -> list[str] | None:
-    """从当前对话历史中取最近一份规范客服列表，供语义选择做服务端复核。"""
+    """从当前用户消息之前倒序查找最近一份规范助手订单列表。
+
+    参数：
+        messages：对话消息序列；去除系统消息后必须以用户消息结束，否则返回 None。
+    """
     conversation_messages = [
         message for message in messages if not isinstance(message, SystemMessage)
     ]
@@ -85,7 +95,12 @@ def _previous_order_list(messages: list[BaseMessage]) -> list[str] | None:
     return None
 
 def _orders_matching_suffix(order_nos: list[str], suffix: str) -> list[str]:
-    """按不区分大小写的编号末尾片段筛选候选，不从助手文字生成编号。"""
+    """按不区分大小写的编号尾段返回匹配候选，不生成新的订单编号。
+
+    参数：
+        order_nos：从可信订单列表取得的完整订单号。
+        suffix：待匹配的尾号原文，由调用方先核验其用户来源。
+    """
     normalized_suffix = suffix.casefold()
     return [
         order_no
@@ -94,7 +109,13 @@ def _orders_matching_suffix(order_nos: list[str], suffix: str) -> list[str]:
     ]
 
 def _order_lookup_result(state: SupportState) -> dict[str, Any]:
-    """只从本人近期订单结果生成列表，或核验选择后开放指定订单的下一步查询。"""
+    """处理本人近期订单结果，生成候选列表或开放已核验订单的下一步查询。
+
+    参数：
+        state：包含最近 query_order 消息、列表模式及候选选择的图状态。
+
+    返回状态增量；失败、无匹配或未知模式均收回工具权限。
+    """
     tool_message = next(
         (
             message
@@ -152,6 +173,7 @@ def _order_lookup_result(state: SupportState) -> dict[str, Any]:
             "direct_reply": _order_list_reply(valid_orders, refund=mode == "refund_list"),
         }
     elif mode in {"selection_order", "selection_logistics"}:
+        # 历史列表只提供候选，必须再次命中本轮本人订单结果才授权后续详情或物流查询。
         requested_order_no = state.get("selection_order_no")
         selected = next(
             (
@@ -200,7 +222,12 @@ def _order_lookup_result(state: SupportState) -> dict[str, Any]:
     }
 
 def _order_list_reply(orders: list[dict[str, Any]], *, refund: bool = False) -> str:
-    """展示本人订单的商品快照，并保留只从服务端生成的可解析订单号。"""
+    """用固定格式展示订单商品快照，使后续选择能解析出原始订单号。
+
+    参数：
+        orders：已过滤且归属当前用户的订单快照列表。
+        refund：是否使用售后办理提示，并提醒用户说明申请原因。
+    """
     options = [
         f"{index}. {order['order_no']} — {_order_items_summary(order)}"
         for index, order in enumerate(orders, start=1)
@@ -209,7 +236,11 @@ def _order_list_reply(orders: list[dict[str, Any]], *, refund: bool = False) -> 
     return header + "\n" + "\n".join(options)
 
 def _order_items_summary(order: dict[str, Any]) -> str:
-    """按工具快照列出前三项商品；省略项按数量汇总，不根据商品名推断内容。"""
+    """列出前三项有效商品并汇总省略项数量，缺少有效明细时明确说明。
+
+    参数：
+        order：工具返回的订单快照，读取 items 中的商品名称与整数数量，不推断内容。
+    """
     items = order.get("items")
     if not isinstance(items, list):
         return "商品明细暂缺"

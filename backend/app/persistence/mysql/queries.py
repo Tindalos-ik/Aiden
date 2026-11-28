@@ -47,7 +47,11 @@ class TicketQuerySummary(NamedTuple):
 
 
 def _checked_limit(limit: int) -> int:
-    """统一校验读取条数，避免调用方误传超大值造成无界列表查询。"""
+    """校验并返回条数；不在允许区间时抛出 ValueError。
+
+    参数：
+        limit：调用方请求的读取上限，须在 1 至 MAX_QUERY_LIMIT 之间。
+    """
     if not 1 <= limit <= MAX_QUERY_LIMIT:
         raise ValueError(f"limit must be between 1 and {MAX_QUERY_LIMIT}")
     return limit
@@ -57,6 +61,9 @@ def _utc_naive(value: datetime | None) -> datetime:
     """将带时区输入转换为 UTC naive；未传时间时取当前 UTC 时刻。
 
     ORM 的 MySQL DATETIME 列不存储时区，因此比较双方都必须使用同一 UTC 约定。
+
+    参数：
+        value：比较基准时间；None 使用当前 UTC，无时区值直接按 UTC 约定使用。
     """
     value = value or datetime.now(timezone.utc)
     if value.tzinfo is not None:
@@ -76,6 +83,12 @@ def list_user_orders(
     user_id 是必需参数，过滤直接放在 SQL WHERE 中，不能只在调用方查询后再过滤。
     selectinload 将订单行作为第二条批量查询加载，避免逐订单访问 items 时产生 N+1 查询。
     结果按下单时间倒序，时间相同时用 UUID 保证稳定顺序。
+
+    参数：
+        session：调用方管理生命周期的只读数据库会话。
+        user_id：订单所有者主键，必须参与 SQL 过滤。
+        limit：结果条数上限，须在 1 至 MAX_QUERY_LIMIT 之间。
+        order_no：可选的公开订单号，提供时精确匹配。
     """
     stmt = (
         select(Order)
@@ -100,6 +113,12 @@ def list_user_after_sale_requests(
 
     两个编号同时传入时同时匹配。申请及关联订单都在 SQL 中限制归属，
     不存在的编号与其他用户的编号得到相同的空结果。
+
+    参数：
+        session：调用方管理的数据库会话。
+        user_id：申请及关联订单必须同时属于的用户主键。
+        request_no：可选售后申请号，提供时精确匹配。
+        order_no：可选订单号，可与申请号共同过滤。
     """
     stmt = (
         select(
@@ -131,6 +150,11 @@ def list_user_tickets(
     """只读本人工单；指定公开编号时精确匹配，否则返回最近至多五条。
 
     用户归属与可选编号均在同一 SQL 中过滤；仅投影工具允许公开的字段。
+
+    参数：
+        session：调用方管理的只读数据库会话。
+        user_id：工单所有者主键。
+        ticket_no：可选的公开工单编号，提供时至多返回一条。
     """
     stmt = (
         select(
@@ -157,6 +181,11 @@ def get_owned_order_with_shipments(
 
     订单号先与 user_id 一同匹配，包裹和轨迹再沿该订单的 ORM 关系预载；不存在或
     属于其他用户的订单都返回 None。仅加载工具回答物流问题需要的字段。
+
+    参数：
+        session：用于读取订单及预加载关系的数据库会话。
+        user_id：当前用户主键，与订单号共同限定归属。
+        order_no：需要查询物流的公开订单号。
     """
     stmt = (
         select(Order)
@@ -195,6 +224,11 @@ def list_order_tracking_events(
     查询路径为轨迹节点 -> 包裹 -> 订单；同时限制订单 ID 和订单所有者 ID。
     即使调用方传入别人的 order_id，也只会得到空列表。joinedload 预载包裹信息，
     以便调用方读取运单号和承运商时不再逐节点查询数据库。
+
+    参数：
+        session：调用方管理的数据库会话。
+        user_id：目标订单的所有者主键。
+        order_id：目标订单的内部主键，与用户主键共同过滤。
     """
     stmt = (
         select(TrackingEvent)
@@ -216,6 +250,11 @@ def get_effective_policy(
 
     生效区间采用左闭右开定义：起始时刻包含在内，结束时刻不包含在内；
     is_active=False 的历史版本即使日期匹配也不会返回。重叠版本时优先取最近生效者。
+
+    参数：
+        session：调用方管理的数据库会话。
+        policy_key：政策主题的精确标识。
+        at：判定生效的时间，None 取当前 UTC。
     """
     instant = _utc_naive(at)
     stmt = (
@@ -239,6 +278,12 @@ def list_matching_effective_policies(
 
     ``contains(autoescape=True)`` 会绑定并转义用户问题识别出的主题词，避免把
     ``%``、``_`` 当作 LIKE 通配符。日期沿用本项目的 UTC DATETIME 约定。
+
+    参数：
+        session：调用方管理的数据库会话。
+        topics：用于政策标识、标题或正文子串匹配的主题词，任一匹配即可。
+        at：判定生效的时间，None 取当前 UTC。
+        limit：返回条数上限，非空主题时须在允许区间内。
     """
     if not topics:
         return []
@@ -273,6 +318,12 @@ def list_conversation_messages(
 
     必须同时匹配 conversation_id 和会话所有者 user_id；会话不存在或不属于该用户时
     都返回空列表。升序结果适合直接构造对话历史，limit 防止一次加载无限消息。
+
+    参数：
+        session：调用方管理的数据库会话。
+        user_id：会话所有者主键。
+        conversation_id：需要读取历史的会话主键。
+        limit：从最早消息开始的读取上限，须在 1 至 MAX_QUERY_LIMIT 之间。
     """
     stmt = (
         select(Message)

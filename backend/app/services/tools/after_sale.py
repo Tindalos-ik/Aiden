@@ -16,12 +16,20 @@ _TOOL_ERROR = "查询暂时无法完成，请稍后重试。"
 
 
 def _json_result(data: dict[str, Any]) -> str:
-    """只向模型返回筛选后的 JSON，不传递 ORM 对象或数据库异常。"""
+    """只向模型返回筛选后的 JSON，不传递 ORM 对象或数据库异常。
+
+    参数：
+        data：含公开售后业务字段的结果字典。
+    """
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def _iso_utc(value: datetime | None) -> str | None:
-    """MySQL DATETIME 在项目内按 UTC 存储，输出时显式标注时区。"""
+    """将按 UTC 保存的 MySQL 时间显式标注为 UTC。
+
+    参数：
+        value：售后记录的可空时间值。
+    """
     return f"{value.isoformat()}Z" if value is not None else None
 
 
@@ -35,6 +43,11 @@ def query_after_sale(
 
     两个编号同时提供时取交集。返回申请号、订单号、类型、状态、原因、申请金额及
     申请/更新时间和可选完成时间；不返回身份字段或数据库主键。
+
+    参数：
+        user_id：已认证图状态注入的用户标识，用于限制售后申请归属。
+        request_no：可选精确申请号，去除空白后不得超过六十四字符。
+        order_no：可选精确订单号，与申请号同时提供时取交集。
     """
     normalized_request_no = (request_no or "").strip() or None
     normalized_order_no = (order_no or "").strip() or None

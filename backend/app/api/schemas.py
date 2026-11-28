@@ -1,3 +1,5 @@
+"""定义认证、会话消息和评价请求体，并约束客户端输入的类型与长度。"""
+
 from typing import Literal
 
 from pydantic import BaseModel, Field

@@ -32,12 +32,20 @@ _QUESTIONS_SEPARATOR = "｜"
 
 
 def _json_result(data: dict[str, Any]) -> str:
-    """以稳定的 UTF-8 JSON 交给模型，避免把 ORM 对象或异常文本泄露到对话中。"""
+    """以稳定的 UTF-8 JSON 交给模型，避免泄露 ORM 对象或异常文本。
+
+    参数：
+        data：已筛选为公开业务字段的工具结果字典。
+    """
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def _iso_utc(value: datetime | None) -> str | None:
-    """将 MySQL 中按 UTC 约定保存的无时区时间标为 UTC。"""
+    """将 MySQL 中按 UTC 约定保存的无时区时间标为 UTC。
+
+    参数：
+        value：数据库时间值，为空时返回 None。
+    """
     return f"{value.isoformat()}Z" if value is not None else None
 
 
@@ -46,7 +54,14 @@ def query_order(
     user_id: Annotated[str, InjectedState("user_id")],
     order_no: str | None = None,
 ) -> str:
-    """查询当前登录用户的订单和商品；订单号可选，省略时返回最近五笔。"""
+    """查询当前登录用户的订单和商品；订单号可选，省略时返回最近五笔。
+
+    参数：
+        user_id：已认证图状态注入的用户标识，不由模型指定。
+        order_no：可选的精确订单号，去除首尾空白后不得超过六十四字符。
+
+    返回筛选后的 JSON；查询异常返回固定错误信息，不泄露数据库细节。
+    """
     normalized_order_no = (order_no or "").strip() or None
     if normalized_order_no is not None and len(normalized_order_no) > 64:
         return _json_result(
@@ -98,7 +113,14 @@ def query_logistics(
     user_id: Annotated[str, InjectedState("user_id")],
     order_no: str,
 ) -> str:
-    """查询当前登录用户指定订单的包裹、承运信息和物流节点。"""
+    """查询当前登录用户指定订单的包裹、承运信息和物流节点。
+
+    参数：
+        user_id：已认证图状态注入的用户标识，限制订单归属。
+        order_no：必填订单号，去除首尾空白后长度不超过六十四字符。
+
+    返回按发货时间及节点时间排序的物流 JSON，不暴露他人订单。
+    """
     normalized_order_no = order_no.strip()
     if not normalized_order_no:
         return _json_result(
@@ -175,6 +197,10 @@ def _display_question(chunk_questions: list[str], section_path: str) -> str:
     3. 两者都为空时给出空串，由调用方决定是否用分类兜底。
 
     不在这里截断或改写问法文本：它是 Agent 判断“这条知识是否对得上用户问题”的依据之一。
+
+    参数：
+        chunk_questions：知识块保存的多种问法，过滤空项后按原顺序连接。
+        section_path：没有有效问法时使用的章节路径文本。
     """
     questions = [value.strip() for value in chunk_questions if value and value.strip()]
     if questions:
@@ -184,7 +210,14 @@ def _display_question(chunk_questions: list[str], section_path: str) -> str:
 
 @tool
 def search_faq(question: str, category: str | None = None) -> str:
-    """检索已入库知识；可先按品类过滤，再返回可追溯的编号证据。"""
+    """检索已入库知识；可先按品类过滤，再返回可追溯的编号证据。
+
+    参数：
+        question：待检索问题，去除首尾空白后不超过五百字符。
+        category：可选品类过滤条件，空值表示不按品类限制。
+
+    返回证据编号和知识来源 JSON；检索服务故障明确报错，不降级为无匹配。
+    """
     normalized_question = question.strip()
     if not normalized_question:
         return _json_result(

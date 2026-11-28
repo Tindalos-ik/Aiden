@@ -16,7 +16,12 @@ SYNTHETIC_EXPERIMENT = 'synthetic_experiment'
 
 
 def require_data_mode(value: dict, data_mode: str = HUMAN_REVIEWED) -> None:
-    """默认消费者拒绝实验数据/模型；旧版未写模式的人工产物仍按原契约消费。"""
+    """检查产物模式与调用者授权一致，不满足时抛出 ValueError。
+
+    参数：
+        value：含数据模式及评估来源声明的数据集或模型产物。
+        data_mode：调用者明确允许消费的人工审核或合成实验模式。
+    """
     if data_mode not in (HUMAN_REVIEWED, SYNTHETIC_EXPERIMENT):
         raise ValueError('unknown topic data mode')
     if value.get('data_mode', HUMAN_REVIEWED) != data_mode:
@@ -28,7 +33,11 @@ def require_data_mode(value: dict, data_mode: str = HUMAN_REVIEWED) -> None:
 
 
 def validate_synthetic_row(row: dict) -> None:
-    """仅接受明确合成预标签，不制造人工隐私或标签确认身份。"""
+    """校验合成监督记录的来源、未人审声明及标签编码。
+
+    参数：
+        row：待校验的合成预标签记录；不得冒用人工审核身份。
+    """
     refs = row.get('source_refs')
     if row.get('source') != 'synthetic' or not isinstance(refs, list) or not refs or any(ref.get('source') != 'synthetic' for ref in refs):
         raise ValueError('synthetic experiment requires exclusively synthetic sources')
@@ -44,13 +53,25 @@ def validate_synthetic_row(row: dict) -> None:
 
 
 def prepare_synthetic_dataset(rows: list[dict], *, seed: int = 42) -> dict:
-    """从原生监督记录重建实验切分；原生组/hash不是新产物的准入证明。"""
+    """从原生监督记录重建实验切分；原生组和哈希不作为新产物的准入证明。
+
+    参数：
+        rows：带标签及来源审计信息的合成记录。
+        seed：控制分组随机排序的种子。
+
+    返回包含实验模式声明、分组切分及指纹的数据集。
+    """
     originals = [{**{k:v for k,v in row.items() if k != 'group_id'}, 'multi_hot': [int(label in row['labels']) for label in LABEL_IDS]} for row in rows]
     result = prepare_dataset(originals, seed=seed, semantic_review=None, data_mode=SYNTHETIC_EXPERIMENT)
     return result
 
 
 def prepare_input(text: str) -> str:
+    """校验问题非空并脱敏，保留诉求标签后返回去除首尾空白的文本。
+
+    参数：
+        text：用户原始问题；必须是非空字符串。
+    """
     if not isinstance(text, str) or not text.strip():
         raise ValueError('nonempty raw user question required')
     text = redact_sensitive_text(text)
@@ -66,24 +87,50 @@ def prepare_input(text: str) -> str:
 
 
 def input_hash(raw: str) -> str:
+    """对输入版本及脱敏问题计算稳定的 SHA-256 指纹。
+
+    参数：
+        raw：需要按当前输入规范脱敏的原始问题。
+    """
     return hashlib.sha256((INPUT_VERSION + '\n' + prepare_input(raw)).encode()).hexdigest()
 
 
 def fingerprint(value) -> str:
+    """对键排序后的紧凑 JSON 表示计算 SHA-256 指纹。
+
+    参数：
+        value：可序列化为 JSON 的数据。
+    """
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def read_jsonl(path: str | Path) -> list[dict]:
+    """读取 UTF-8 逐行 JSON，忽略空行并返回记录列表。
+
+    参数：
+        path：输入 JSONL 文件路径。
+    """
     return [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip()]
 
 
 def write_new_json(path: str | Path, value) -> None:
+    """以独占创建方式写入格式化 JSON，目标存在时不覆盖。
+
+    参数：
+        path：待创建的 JSON 文件路径。
+        value：需要序列化保存的数据。
+    """
     with Path(path).open('x', encoding='utf-8') as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.write('\n')
 
 
 def dataset_coverage(splits: dict) -> dict:
+    """汇总各切分的样本、分组、多标签、类别覆盖与人审数量。
+
+    参数：
+        splits：以切分名称为键、标注记录列表为值的映射。
+    """
     from .taxonomy import LABEL_IDS
     result = {}
     for name, rows in splits.items():
@@ -97,6 +144,14 @@ def prepare_dataset(rows: list[dict], *, seed: int = 42, semantic_review: dict |
 
     精确原话合并来源审计，近重复保留自然问法但共组。实验预标签不成为人工真值。
     默认semantic_review={dataset_hash,confirmed,reviewer,revision}必须由人工签署。
+
+    参数：
+        rows：包含脱敏原话、标签、来源及审核记录的原始样本。
+        seed：确定分组随机顺序的种子。
+        semantic_review：绑定数据指纹的人工语义复核声明，实验模式可为空。
+        data_mode：人工审核或显式合成实验模式，决定准入与评估要求。
+
+    返回含分组切分、覆盖统计和指纹的数据集；审核或一致性不符时抛出 ValueError。
     """
     if data_mode not in (HUMAN_REVIEWED, SYNTHETIC_EXPERIMENT):
         raise ValueError('unknown topic data mode')
@@ -154,6 +209,11 @@ def prepare_dataset(rows: list[dict], *, seed: int = 42, semantic_review: dict |
         raise ValueError(f'human semantic review required for dataset_hash={dataset_hash}')
     parent = list(range(len(records)))
     def find(i):
+        """查找并压缩样本所在的并查集根节点。
+
+        参数：
+            i：待查询样本在记录列表中的索引。
+        """
         while parent[i] != i:
             parent[i] = parent[parent[i]]
             i = parent[i]
@@ -195,6 +255,11 @@ def prepare_dataset(rows: list[dict], *, seed: int = 42, semantic_review: dict |
             if not candidates:
                 raise ValueError('insufficient human-confirmed held-out groups')
             def score(k):
+                """评估候选组对训练来源保留和当前切分类别覆盖的贡献。
+
+                参数：
+                    k：候选语义组的根节点标识。
+                """
                 counts = {label:remaining_counts[label] for label in group_labels[k]}
                 return (all(n > 1 for n in counts.values()), sum(1/counts[label] for label in group_labels[k]-covered))
             chosen = max(candidates,key=score)
@@ -217,6 +282,14 @@ def prepare_dataset(rows: list[dict], *, seed: int = 42, semantic_review: dict |
 
 
 def attach_augmentations(dataset: dict, rows: list[dict]) -> dict:
+    """校验增强样本与训练父样本的绑定，复制数据集后追加并重新校验。
+
+    参数：
+        dataset：已通过人工审核的原始分组数据集。
+        rows：仅可归入训练集且已完成人工隐私和语义确认的增强记录。
+
+    返回更新训练指纹与覆盖统计的新数据集；不修改传入数据集。
+    """
     require_data_mode(dataset)
     parents = {r['id']: r for r in dataset['splits']['train']}
     for row in rows:
@@ -242,7 +315,14 @@ def attach_augmentations(dataset: dict, rows: list[dict]) -> dict:
 
 
 def validate_dataset(dataset: dict, *, data_mode: str = HUMAN_REVIEWED) -> None:
-    """消费端重新构建原始分组切分，防止自改hash绕过泄漏与人工gate。"""
+    """重建原始分组切分并检查增强谱系，阻止篡改指纹掩盖数据泄漏。
+
+    参数：
+        dataset：包含切分、指纹、原始顺序及审核声明的数据集。
+        data_mode：调用方授权消费的数据模式。
+
+    不一致、缺少审核或增强数据跨入留出集时抛出 ValueError。
+    """
     require_data_mode(dataset, data_mode)
     if data_mode == SYNTHETIC_EXPERIMENT and dataset.get('label_ids') != list(LABEL_IDS):
         raise ValueError('synthetic label order mismatch')

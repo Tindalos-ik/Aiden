@@ -55,11 +55,17 @@ class LengthMeasurement:
 class LengthMeter:
     """按配置对文本做 token 计量。
 
-    exact 模式下的 tokenizer 是延迟加载的：模块导入不会读文件，只有真正测量时才加载，
-    并且按路径缓存，避免在同一进程内重复初始化。
+    模块导入不会读分词器文件；构造计量器时才尝试加载，默认计量器由进程级缓存复用。
     """
 
     def __init__(self, tokenizer_path: str, chars_per_token: float, require_exact: bool) -> None:
+        """初始化计量方式；强制精确模式但无法加载分词器时抛 RuntimeError。
+
+        参数：
+            tokenizer_path：本地 tokenizer.json 路径；空字符串表示使用字符估算。
+            chars_per_token：字符估算时每个 token 对应的字符数，应为正数。
+            require_exact：是否禁止在分词器缺失或加载失败时使用估算。
+        """
         self._tokenizer_path = tokenizer_path
         self._chars_per_token = chars_per_token
         self._tokenizer = self._load_tokenizer(tokenizer_path) if tokenizer_path else None
@@ -71,7 +77,11 @@ class LengthMeter:
 
     @staticmethod
     def _load_tokenizer(tokenizer_path: str):
-        """尝试加载本地 tokenizer.json；失败时返回 None 以便退回字符估算。"""
+        """尝试加载本地分词器；缺少依赖或文件加载失败时返回 None。
+
+        参数：
+            tokenizer_path：交给 tokenizers 读取的本地 tokenizer.json 路径。
+        """
         try:
             from tokenizers import Tokenizer
         except ImportError:
@@ -94,7 +104,11 @@ class LengthMeter:
         )
 
     def estimate_tokens(self, text: str) -> int:
-        """估算文本的 token 数；空文本为 0。"""
+        """返回正文 token 数；有分词器时精确计数，否则向上取整估算，空文本为 0。
+
+        参数：
+            text：待计量的实际正文；精确模式不计模型特殊标记。
+        """
         if not text:
             return 0
         if self._tokenizer is not None:
@@ -103,7 +117,11 @@ class LengthMeter:
         return max(1, int(len(text) / self._chars_per_token + 0.999))
 
     def tokens_for_length(self, length: int) -> int:
-        """仅在估算模式下按字符长度换算；精确模式必须计量实际文本。"""
+        """按字符长度换算 token 数；精确模式抛 ValueError，非正长度返回 0。
+
+        参数：
+            length：待换算的字符数量，仅用于字符估算模式。
+        """
         if self._tokenizer is not None:
             raise ValueError("精确分词模式不能从字符长度推算 token 数，请传入实际文本。")
         if length <= 0:
@@ -126,6 +144,9 @@ def split_sentences(text: str) -> list[str]:
 
     先按硬换行分段，再按句末标点切分；连续标点和闭合引号留在前一句。未带句末标点的行尾
     视为段落边界，绝不按字符数截断正文。
+
+    参数：
+        text：待切句的原始正文，空白行不生成句子。
     """
     sentences: list[str] = []
     for line in _LINE_BREAK.split(text):
@@ -150,6 +171,11 @@ def split_sentences(text: str) -> list[str]:
 
 
 def longest_sentence_tokens(sentences: list[str], meter: LengthMeter | None = None) -> int:
-    """返回一组句子中最长的 token 数，用于判断句子是否超过单句上限。"""
+    """返回最长句子的 token 数；句子列表为空时返回 0。
+
+    参数：
+        sentences：待比较的完整句子列表。
+        meter：句子长度计量器；未提供时使用进程缓存的默认计量器。
+    """
     active_meter = meter or get_length_meter()
     return max((active_meter.estimate_tokens(sentence) for sentence in sentences), default=0)

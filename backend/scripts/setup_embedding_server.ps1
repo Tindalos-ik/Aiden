@@ -58,6 +58,12 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Write-Step {
+    <#
+    .SYNOPSIS
+    输出空行及青色阶段标题，便于在安装日志中区分操作步骤。
+    .PARAMETER Message
+    当前步骤的标题文字，只用于终端显示。
+    #>
     param([string]$Message)
     Write-Host ''
     Write-Host "==> $Message" -ForegroundColor Cyan

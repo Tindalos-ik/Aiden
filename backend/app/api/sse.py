@@ -1,3 +1,5 @@
+"""筛选可公开的客服执行进度，并将事件编码为前端消费的 SSE 文本。"""
+
 import json
 from typing import Any
 
@@ -18,6 +20,11 @@ def progress_payload(event: dict[str, Any]) -> dict[str, str] | None:
     """只转发本图实际阶段与顶层工具调用，不映射嵌套模型或缓存节点。
 
     进度不包含模型草稿、工具参数或原始结果；同阶段可因不同诉求真实执行多次。
+
+    参数：
+        event：图运行时产生的事件，包含事件类型、节点元数据和事件数据。
+
+    返回可公开的阶段及提示文本；不属于允许节点或工具的事件返回 None。
     """
     node = event.get("metadata", {}).get("langgraph_node")
     name = event.get("name")
@@ -36,6 +43,12 @@ def sse_event(name: str, payload: dict[str, Any]) -> str:
     """编码单条 SSE 事件，保持 remote.ts 所需的 event/data 双行格式。
 
     JSON 紧凑编码可安全承载换行和中文；末尾空行是 SSE 的事件边界，不能省略。
+
+    参数：
+        name：写入 event 行的事件名称，由调用方选择前端支持的类型。
+        payload：写入 data 行的 JSON 对象，必须可由 JSON 编码器序列化。
+
+    返回以空行结束的完整事件文本。
     """
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"event: {name}\ndata: {data}\n\n"

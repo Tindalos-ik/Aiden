@@ -30,12 +30,20 @@ from app.persistence.mysql import knowledge as knowledge_repo
 
 
 def _print_json(payload: object) -> None:
-    """以稳定的 UTF-8 JSON 输出结果，便于人工核对或重定向保存。"""
+    """以稳定的 UTF-8 JSON 输出结果，便于人工核对或重定向保存。
+
+    参数：
+        payload：需要输出的统计或处理结果；特殊类型转换为字符串。
+    """
     print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
 def _summarize(results: list[indexing.SourceImportResult]) -> dict:
-    """把逐来源结果汇总成便于阅读的统计。"""
+    """返回逐来源导入结果的数量汇总。
+
+    参数：
+        results：索引服务返回的各来源导入统计列表。
+    """
     return {
         "sources": len(results),
         "chunks": sum(item.chunks for item in results),
@@ -48,7 +56,13 @@ def _summarize(results: list[indexing.SourceImportResult]) -> dict:
 
 
 def _run_import_markdown(args: argparse.Namespace) -> int:
-    """导入目录下的 Markdown 文件；只写 knowledge_chunks，不触碰业务表。"""
+    """导入目录下的 Markdown 文件；只写 knowledge_chunks，不触碰业务表。
+
+    参数：
+        args：命令行参数，directory 指定目录，pattern 指定文件匹配规则。
+
+    打印逐来源与合计结果，完成返回 0。
+    """
     directory = Path(args.directory).expanduser() if args.directory else rag_settings.knowledge_directory
     print(f"长度计量：{indexing.length_measurement_note()}")
     print(f"知识目录：{directory}")
@@ -64,7 +78,13 @@ def _run_import_markdown(args: argparse.Namespace) -> int:
 
 
 def _run_import_faq(args: argparse.Namespace) -> int:
-    """导入启用中的 FAQ 行；只读取 faq 表，不修改或清空任何已有数据。"""
+    """读取启用中的 FAQ 并导入知识块，不修改或清空 FAQ 原表。
+
+    参数：
+        args：命令行参数，limit 限制读取的 FAQ 行数。
+
+    输出导入统计，完成返回 0。
+    """
     rows = knowledge_repo.list_active_faq_rows(args.limit)
     results = indexing.index_faq_rows(rows)
     payload = {
@@ -78,7 +98,13 @@ def _run_import_faq(args: argparse.Namespace) -> int:
 
 
 def _run_vectorize(args: argparse.Namespace) -> int:
-    """扫描待向量化块并补齐，成功回填 vector_id 与状态。"""
+    """扫描待向量化块并补齐，成功回填 vector_id 与状态。
+
+    参数：
+        args：命令行参数，limit 限制本次处理量，cleanup 控制是否清理作废向量。
+
+    未配置嵌入服务返回 2；全部成功返回 0，尚有本轮未完成块返回 1。
+    """
     if not rag_settings.embedding_service_configured:
         print("未配置 EMBEDDING_BASE_URL，无法向量化；请先在 backend/.env 中配置向量服务地址。")
         return 2
@@ -96,7 +122,13 @@ def _run_vectorize(args: argparse.Namespace) -> int:
 
 
 def _run_scan_pending(args: argparse.Namespace) -> int:
-    """只扫描待向量化记录，用于确认中断后还有多少块需要补齐（不写任何数据）。"""
+    """只扫描待向量化记录，不写数据。
+
+    参数：
+        args：命令行参数，limit 限制列出的待处理块数。
+
+    打印块 ID 和状态统计；无待处理块返回 0，否则返回 1。
+    """
     pending = knowledge_repo.list_pending_chunks(args.limit)
     payload = {
         "command": "scan-pending",
@@ -109,14 +141,22 @@ def _run_scan_pending(args: argparse.Namespace) -> int:
 
 
 def _run_cleanup_vectors(args: argparse.Namespace) -> int:
-    """删除已作废块在 Milvus 中的向量，可重复执行。"""
+    """删除已作废块在 Milvus 中的向量，打印删除数量并返回 0，可重复执行。
+
+    参数：
+        args：统一命令分发传入的参数对象，本命令不读取其中字段。
+    """
     removed = indexing.cleanup_superseded_vectors()
     _print_json({"command": "cleanup-vectors", "deleted_superseded_vectors": removed})
     return 0
 
 
 def _run_stats(args: argparse.Namespace) -> int:
-    """输出各向量状态的块数，用于建库后的自检。"""
+    """输出向量状态计数、集合及嵌入配置，不写数据，完成返回 0。
+
+    参数：
+        args：统一命令分发传入的参数对象，本命令不读取其中字段。
+    """
     payload = {
         "command": "stats",
         "by_status": knowledge_repo.count_chunks_by_status(),
@@ -130,7 +170,11 @@ def _run_stats(args: argparse.Namespace) -> int:
 
 
 def _run_chunks(args: argparse.Namespace) -> int:
-    """分页查看已入库的知识块，作为后续在线检索读取接口的自检入口。"""
+    """分页查看已入库知识块，输出可序列化记录并返回 0。
+
+    参数：
+        args：命令行参数，category 筛选分类，limit 与 offset 控制分页。
+    """
     rows = knowledge_repo.list_knowledge_chunks(
         category=args.category, limit=args.limit, offset=args.offset
     )
@@ -140,7 +184,7 @@ def _run_chunks(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造命令行解析器。"""
+    """构造并返回导入、向量化、待处理查询、清理和统计子命令的参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="python -m scripts.build_knowledge_base",
         description="离线建库：Markdown 知识与现有 FAQ -> MySQL -> BGE-M3 -> Milvus。",
@@ -197,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
 
     建库依赖 MySQL、BGE-M3 服务和 Milvus，任一不可用时给出一行可读错误并返回退出码 2；
     加 `--traceback` 可以看到完整堆栈。退出码约定：0 成功，1 还有遗留待向量化块，2 出错。
+
+    参数：
+        argv：待解析的命令行参数；为 None 时使用当前进程参数。
     """
     parser = build_parser()
     args = parser.parse_args(argv)

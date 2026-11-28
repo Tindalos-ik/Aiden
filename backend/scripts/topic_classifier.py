@@ -11,6 +11,13 @@ from datetime import datetime, timezone
 
 
 def utc_datetime(value):
+    """把带时区的 ISO 8601 时间转换成无时区的 UTC 时间供数据库筛选。
+
+    参数：
+        value：命令行传入的时间文本，必须包含 UTC 偏移。
+
+    返回 UTC 时间；缺少偏移时抛出命令行参数错误。
+    """
     result = datetime.fromisoformat(value.replace('Z','+00:00'))
     if result.tzinfo is None:
         raise argparse.ArgumentTypeError('ISO8601 UTC offset required')
@@ -18,6 +25,13 @@ def utc_datetime(value):
 
 
 def source_cursor(value):
+    """解析按创建时间与来源 UUID 排序的增量分页游标。
+
+    参数：
+        value：以逗号分隔的 ISO 8601 时间与来源 UUID 文本。
+
+    返回时间和来源 ID 二元组；格式错误时抛出命令行参数错误。
+    """
     try:
         timestamp, source_id = value.rsplit(',',1)
         from uuid import UUID
@@ -28,6 +42,14 @@ def source_cursor(value):
 
 
 def main(argv=None) -> int:
+    """执行导出、数据准备、训练、预测、评估、批处理或人工复核子命令。
+
+    参数：
+        argv：待解析的命令行参数列表；为 None 时读取当前进程参数。
+
+    输出 JSON 结果，成功返回 0，已捕获的数据、文件或依赖错误返回 2。
+    合成实验必须显式启用，批处理入口仍仅接受人工审核产物；新输出拒绝覆盖。
+    """
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command',required=True)
     export = sub.add_parser('export'); export.add_argument('--output',required=True); export.add_argument('--limit',type=int,default=20)
@@ -52,6 +74,11 @@ def main(argv=None) -> int:
         command.add_argument('--after',type=source_cursor,help='ISO8601_DATETIME,UUID')
     args = p.parse_args(argv)
     def load(path):
+        """读取子命令指定的 UTF-8 JSON 配置、数据集或审核结果。
+
+        参数：
+            path：需要读取的本地 JSON 文件路径。
+        """
         return json.loads(Path(path).read_text(encoding='utf-8'))
     data_mode = SYNTHETIC_EXPERIMENT if getattr(args, 'synthetic_experiment', False) else HUMAN_REVIEWED
     try:

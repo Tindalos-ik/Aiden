@@ -9,6 +9,11 @@ from .taxonomy import LABEL_IDS, TAXONOMY_VERSION, load_taxonomy
 
 
 def file_hash(path: Path) -> str:
+    """分块读取文件并返回 SHA-256 校验值。
+
+    参数：
+        path：待校验文件的路径对象。
+    """
     digest = hashlib.sha256()
     with path.open('rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -17,6 +22,14 @@ def file_hash(path: Path) -> str:
 
 
 def select_labels(scores: dict, thresholds: dict) -> tuple[list[str], str]:
+    """按逐类阈值选标签；other 与具体主题冲突时返回不确定状态。
+
+    参数：
+        scores：包含全部主题且值在零到一之间的有限分数映射。
+        thresholds：包含全部主题且值严格介于零与一之间的阈值映射。
+
+    返回标签列表及分类状态；非法向量抛出 ValueError。
+    """
     if set(scores) != set(LABEL_IDS) or set(thresholds) != set(LABEL_IDS) or any(not math.isfinite(v) or not 0 <= v <= 1 for v in scores.values()) or any(not math.isfinite(v) or not 0 < v < 1 for v in thresholds.values()):
         raise ValueError('invalid score/threshold label vector')
     labels = [k for k in LABEL_IDS if scores[k] >= thresholds[k]]
@@ -27,7 +40,14 @@ def select_labels(scores: dict, thresholds: dict) -> tuple[list[str], str]:
 
 
 def validate_metadata(metadata: dict, *, data_mode: str = HUMAN_REVIEWED) -> None:
-    """候选静态契约校验；不校验磁盘权重或授予模型执行就绪状态。"""
+    """校验候选元数据静态契约，不校验磁盘权重或授予执行就绪状态。
+
+    参数：
+        metadata：训练产物的分类体系、阈值、数据谱系和版本声明。
+        data_mode：调用方显式授权的数据模式。
+
+    元数据缺失、版本或内容指纹不符时抛出 ValueError。
+    """
     m = metadata
     require_data_mode(m, data_mode)
     if m.get('taxonomy') != load_taxonomy() or m.get('label_ids') != list(LABEL_IDS) or m.get('taxonomy_version') != TAXONOMY_VERSION or m.get('input_version') != INPUT_VERSION:
@@ -46,7 +66,17 @@ def validate_metadata(metadata: dict, *, data_mode: str = HUMAN_REVIEWED) -> Non
 
 
 class EncoderPredictor:
+    """严格校验本地训练产物后执行多标签编码器推理，不回退到基线。"""
     def __init__(self, artifact_dir, device='cpu', *, data_mode: str = HUMAN_REVIEWED):
+        """核对元数据和文件校验值，加载完整本地权重及分词器并设为评估模式。
+
+        参数：
+            artifact_dir：含 metadata.json、模型权重及分词器的本地产物目录。
+            device：加载模型和输入张量的计算设备。
+            data_mode：授权消费的人工审核或合成实验模式。
+
+        产物不完整或配置不兼容时直接失败，禁止随机权重推理。
+        """
         directory = Path(artifact_dir)
         self.metadata = json.loads((directory / 'metadata.json').read_text(encoding='utf-8'))
         m = self.metadata
@@ -72,6 +102,13 @@ class EncoderPredictor:
         self.taxonomy_version = TAXONOMY_VERSION
         self.thresholds = thresholds
     def predict_batch(self, texts):
+        """脱敏并编码问题，在无梯度推理中计算分数后按校准阈值选择标签。
+
+        参数：
+            texts：保持输出顺序的原始问题序列；为空时返回空列表。
+
+        返回每条问题的完整类别分数、标签列表和分类状态。
+        """
         if not texts:
             return []
         encoded = self.tokenizer([prepare_input(x) for x in texts], padding=True, truncation=True, max_length=self.metadata['train_args']['max_length'], return_tensors='pt').to(self.device)

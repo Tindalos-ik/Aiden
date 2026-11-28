@@ -1,3 +1,5 @@
+"""提供普通用户的会话、人工留言、回答评价及智能客服 SSE 流式消息接口。"""
+
 import asyncio
 import logging
 from typing import Any
@@ -31,7 +33,14 @@ router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
 @router.post("/{conversation_id}/handoff")
 def handoff(conversation_id: str, actor: dict = Depends(current_actor)) -> dict[str, Any]:
-    """用户申请实时人工队列，和登记工单是独立操作。"""
+    """将用户会话申请加入实时人工队列，返回处理结果；与登记工单独立。
+
+    会话不存在返回 404，当前状态不允许操作返回 409。
+
+    参数：
+        conversation_id：路径中的目标会话 ID，由仓储校验用户归属。
+        actor：Cookie 会话校验得到的普通用户身份，提供归属校验所需的用户 ID。
+    """
     try:
         return request_handoff(conversation_id, actor["id"])
     except LookupError as exc:
@@ -43,7 +52,15 @@ def handoff(conversation_id: str, actor: dict = Depends(current_actor)) -> dict[
 @router.post("/{conversation_id}/messages")
 def send_user_human_message(conversation_id: str, body: HumanMessageRequest,
                             actor: dict = Depends(current_actor)) -> dict[str, Any]:
-    """waiting/staff 阶段在原会话写入用户留言。"""
+    """在 waiting/staff 阶段写入用户留言并返回消息，不触发智能回答。
+
+    空白正文返回 422，会话不存在返回 404，状态冲突返回 409。
+
+    参数：
+        conversation_id：路径中的目标会话 ID。
+        body：客户端提交的人工阶段留言，正文会去除首尾空白。
+        actor：Cookie 会话校验得到的普通用户身份，限定可写入的会话。
+    """
     if not body.text.strip():
         raise HTTPException(status_code=422, detail="消息内容不能为空")
     try:
@@ -56,7 +73,11 @@ def send_user_human_message(conversation_id: str, body: HumanMessageRequest,
 
 @router.get("")
 def conversations(actor: dict = Depends(current_actor)) -> list[dict[str, Any]]:
-    """只列出当前 Cookie 用户拥有的会话。"""
+    """返回当前 Cookie 用户拥有的会话列表。
+
+    参数：
+        actor：Cookie 会话校验得到的普通用户身份，按其 ID 查询会话。
+    """
     return list_user_conversations(actor["id"])
 
 
@@ -64,13 +85,23 @@ def conversations(actor: dict = Depends(current_actor)) -> list[dict[str, Any]]:
 def create_conversation(
     _body: CreateConversationRequest, actor: dict = Depends(current_actor)
 ) -> dict[str, Any]:
-    """创建新的 MySQL 会话，并保持 remoteApi 需要的 201 响应契约。"""
+    """创建归属当前用户的 MySQL 会话，返回会话资料及 HTTP 201。
+
+    参数：
+        _body：已通过请求模型校验的空请求体，当前不含创建选项。
+        actor：Cookie 会话校验得到的普通用户身份，作为新会话所有者。
+    """
     return create_mysql_conversation(actor["id"])
 
 
 @router.get("/{conversation_id}/messages")
 def messages(conversation_id: str, actor: dict = Depends(current_actor)) -> list[dict[str, Any]]:
-    """读取历史时由仓储在 SQL 条件中同时校验会话 ID 和用户 ID。"""
+    """返回会话历史；仓储在 SQL 中同时校验会话和用户 ID，无权访问时返回 404。
+
+    参数：
+        conversation_id：路径中的目标会话 ID。
+        actor：Cookie 会话校验得到的普通用户身份，限定历史消息归属。
+    """
     owned, result = list_owned_messages(conversation_id, actor["id"])
     if not owned:
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -84,7 +115,16 @@ def message_feedback(
     body: MessageFeedbackRequest,
     actor: dict = Depends(current_actor),
 ) -> dict[str, str]:
-    """反馈只绑定当前用户会话中已完成的助手回答；相同评分重试幂等。"""
+    """评价当前用户会话中已完成的助手回答；相同评分重试幂等。
+
+    返回保存结果；会话或消息不存在返回 404，不满足评价条件返回 409。
+
+    参数：
+        conversation_id：路径中的消息所属会话 ID。
+        message_id：路径中被评价的助手消息 ID。
+        body：客户端选择的满意或不满意评分。
+        actor：Cookie 会话校验得到的普通用户身份，用于校验会话归属。
+    """
     try:
         return submit_message_feedback(conversation_id, actor["id"], message_id, body.rating)
     except LookupError as exc:
@@ -103,6 +143,13 @@ async def stream_message(
 
     start 的 messageId 是 MySQL 助手行主键；delta 是未核验的实时正文草稿，
     final 是核验并落库后的权威正文和引用。error/done 互斥；断线只收尾数据库。
+
+    参数：
+        conversation_id：路径中的目标会话 ID，必须归属当前用户。
+        body：用户正文及可选的客户端消息幂等键，正文去除首尾空白后不能为空。
+        actor：Cookie 会话校验得到的普通用户身份，作为消息归属与图运行身份。
+
+    返回 SSE 响应；建流前不存在的会话、空白消息和状态冲突分别返回 404、422、409。
     """
     conversation = get_owned_conversation(conversation_id, actor["id"])
     if not conversation:
@@ -118,6 +165,12 @@ async def stream_message(
         raise HTTPException(status_code=404, detail="会话不存在") from exc
 
     async def event_stream():
+        """依次产出启动、进度、草稿和终态事件，或重放已完成的幂等回答。
+
+        捕获外层会话、身份、消息对；不在生成期间持有数据库会话。
+        只有保存结果才作为 final 发出；失败发出 error 而不再发 done。
+        取消会继续传播，并在尚未完成时将助手占位消息收尾为 stopped。
+        """
         answer_so_far = ""
         finished = False
         try:

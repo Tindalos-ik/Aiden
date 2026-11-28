@@ -18,6 +18,11 @@ class ReviewConflict(ValueError):
 
 
 def _row(row: ReviewQueue) -> dict[str, Any]:
+    """返回审核与入库状态的普通字典，不暴露同步租约令牌。
+
+    参数：
+        row：需要序列化的待审问题实体。
+    """
     return {
         "id": row.id, "normalized_question": row.normalized_question,
         "example_answer": row.example_answer, "occurrence_count": row.occurrence_count,
@@ -34,7 +39,12 @@ ISSUE_TYPES = ("knowledge_gap", "retrieval_miss", "policy_gap", "service_failure
 
 
 def _original_scope(start_at: datetime | None, end_at: datetime | None) -> list:
-    """时间范围始终作用于原始事件；归并时间和审核时间不是问题发生时间。"""
+    """构造原始事件创建时间的左闭右开范围，不按归并或审核时间过滤。
+
+    参数：
+        start_at：包含在内的原始记录创建时间下界，None 不限制。
+        end_at：不包含在内的原始记录创建时间上界，None 不限制。
+    """
     predicates = []
     if start_at is not None:
         predicates.append(LowConfidenceQuestion.created_at >= start_at)
@@ -44,6 +54,12 @@ def _original_scope(start_at: datetime | None, end_at: datetime | None) -> list:
 
 
 def _original_counts(start_at: datetime | None = None, end_at: datetime | None = None):
+    """构造按归并问题汇总原始次数、去重反馈次数与问题证据的 SQL 子查询。
+
+    参数：
+        start_at：原始事件创建时间下界，包含该时刻。
+        end_at：原始事件创建时间上界，不包含该时刻。
+    """
     original = LowConfidenceQuestion
     feedback_key = case(
         (original.entrypoint == "user_feedback_unresolved",
@@ -62,6 +78,11 @@ def _original_counts(start_at: datetime | None = None, end_at: datetime | None =
 
 
 def _issue_predicates(counts) -> dict:
+    """按人工驳回原因和原始证据构造可并存的问题类型条件。
+
+    参数：
+        counts：包含范围内原始次数和知识、政策、服务异常标志的聚合子查询。
+    """
     # 低分/空召回只是疑似知识缺口，绝不替代人工“已有知识未召回”结论。
     miss = ReviewQueue.rejection_reason == "existing_knowledge_not_retrieved"
     knowledge = and_(func.coalesce(counts.c.knowledge_gap, 0) == 1,
@@ -78,6 +99,11 @@ def _issue_predicates(counts) -> dict:
 
 
 def _operational_row(result) -> dict[str, Any]:
+    """组合审核行、范围内计数和问题类型标志，返回运营列表字典。
+
+    参数：
+        result：查询结果元组，依次包含审核实体、原始次数、反馈次数及 ISSUE_TYPES 对应标志。
+    """
     row, original_count, feedback_count, *flags = result
     return {**_row(row), "scoped_occurrence_count": original_count,
             "scoped_feedback_count": feedback_count,
@@ -93,6 +119,17 @@ def list_reviews(status: str, limit: int, offset: int, *, sort: str = "recent",
     原始问题数只包含列表中归并问题关联的范围内记录，不混入未归并原话。
     热度沿用全生命周期 occurrence_count；范围内频次单独返回，避免混淆口径。
     分类可多标签，仅代表可见证据，不表示补库后已复问验证或政策已修复。
+
+    参数：
+        status：审核状态过滤值；all 不限制状态。
+        limit：单页结果数，直接交给 SQL LIMIT。
+        offset：分页跳过的记录数。
+        sort：heat 优先按全生命周期频次倒序，其余按创建时间倒序。
+        category：可选的精确分类过滤值。
+        uncategorized：是否仅保留分类为空值或空字符串的记录，可与分类条件叠加。
+        start_at：原始事件创建时间下界，包含该时刻。
+        end_at：原始事件创建时间上界，不包含该时刻。
+        issue_type：可选 ISSUE_TYPES 类型，根据可见证据过滤。
     """
     counts = _original_counts(start_at, end_at)
     issues = _issue_predicates(counts)
@@ -151,6 +188,11 @@ def list_reviews(status: str, limit: int, offset: int, *, sort: str = "recent",
 
 
 def review_detail(review_id: str) -> dict[str, Any]:
+    """返回单个待审问题、全生命周期统计及按时间排序的原始证据。
+
+    参数：
+        review_id：待审问题主键；不存在时抛出 LookupError。
+    """
     with get_session_factory()() as session:
         row = session.get(ReviewQueue, review_id)
         if row is None:
@@ -176,7 +218,12 @@ def review_detail(review_id: str) -> dict[str, Any]:
 
 
 def pending_originals(batch_size: int = 30, after: tuple[Any, str] | None = None) -> list[tuple[Any, str, str]]:
-    """单次只取稳定批量；游标确保失败记录不阻断同轮下一批。"""
+    """按稳定时间和主键顺序读取未归并原话，返回时间、主键、原问元组列表。
+
+    参数：
+        batch_size：本批最多读取条数。
+        after：上一批末尾的创建时间与主键游标，不包含该记录；None 从头开始。
+    """
     with get_session_factory()() as session:
         stmt = select(LowConfidenceQuestion.created_at, LowConfidenceQuestion.id,
                       LowConfidenceQuestion.original_question).where(
@@ -193,6 +240,12 @@ def pending_originals(batch_size: int = 30, after: tuple[Any, str] | None = None
 
 
 def record_processing_error(original_id: str, reason: str) -> None:
+    """短事务保存尚未归并原话的处理错误；不存在或已归并时不操作。
+
+    参数：
+        original_id：处理失败的原始问题主键。
+        reason：失败说明，仅保存前 255 字符。
+    """
     with get_session_factory().begin() as session:
         row = session.get(LowConfidenceQuestion, original_id)
         if row is not None and row.matched_review_id is None:
@@ -209,7 +262,18 @@ def pending_candidates() -> list[tuple[str, str]]:
 
 def merge_original(original_id: str, question: str, answer: str,
                    candidate_id: str | None, observed: list[tuple[str, str]]) -> str:
-    """锁绑定同一 MySQL 连接直到提交后释放；候选变化须在事务外重做模型判断。"""
+    """持连接级命名锁和行锁完成归并，候选变化时由调用方在事务外重做模型判断。
+
+    参数：
+        original_id：需要归并的原始问题主键。
+        question：创建新待审问题时使用的规范化问法。
+        answer：创建新待审问题时使用的示例答案。
+        candidate_id：选中的 pending 问题主键；None 表示创建新问题。
+        observed：模型判断前观察到的完整候选主键与问法列表，须与锁内当前列表一致。
+
+    返回 already、changed、created 或 merged。命名锁获取失败抛出 ReviewConflict，
+    原话不存在抛出 LookupError。固定连接直到提交后释放锁，未提交事务先回滚再释放。
+    """
     with get_engine().connect() as connection:
         acquired = connection.scalar(select(func.get_lock("aiden-review-merge", 10)))
         connection.commit()
@@ -255,7 +319,17 @@ def merge_original(original_id: str, question: str, answer: str,
 
 def approve(review_id: str, staff_id: str, answer: str, category: str | None,
             note: str | None) -> dict[str, Any]:
-    """审核与 FAQ 插入同事务；重试只复用本行关联的 FAQ。"""
+    """锁定审核行并原子创建启用 FAQ，标记 approved 和待同步；相同重试复用原 FAQ。
+
+    参数：
+        review_id：需要通过审核的待审问题主键。
+        staff_id：记录审核人的员工主键，身份由调用方校验。
+        answer：审核通过的正式答案，重试时须与已保存内容一致。
+        category：正式 FAQ 分类，可为空。
+        note：审核备注，可为空。
+
+    返回审核字典；缺失抛出 LookupError，已驳回或重试内容变化抛出 ReviewConflict。
+    """
     with get_session_factory().begin() as session:
         row = session.scalar(select(ReviewQueue).where(ReviewQueue.id == review_id).with_for_update())
         if row is None:
@@ -282,6 +356,16 @@ def approve(review_id: str, staff_id: str, answer: str, category: str | None,
 
 
 def reject(review_id: str, staff_id: str, reason: str, note: str | None) -> dict[str, Any]:
+    """锁定 pending 行后驳回；相同原因与备注的已驳回重试返回原记录。
+
+    参数：
+        review_id：需要驳回的待审问题主键。
+        staff_id：记录审核人的员工主键。
+        reason：人工确认的驳回原因标识。
+        note：可选审核备注。
+
+    返回审核字典；缺失抛出 LookupError，其他已审核情形抛出 ReviewConflict。
+    """
     with get_session_factory().begin() as session:
         row = session.scalar(select(ReviewQueue).where(ReviewQueue.id == review_id).with_for_update())
         if row is None:
@@ -300,7 +384,14 @@ def reject(review_id: str, staff_id: str, reason: str, note: str | None) -> dict
 
 
 def claim_sync(review_id: str) -> tuple[str, dict[str, str | None]] | None:
-    """原子声明同步归属；进程中断的租约到期后可重试。"""
+    """锁行认领十分钟同步租约，返回租约令牌与关联 FAQ 普通字段。
+
+    参数：
+        review_id：已通过审核且关联 FAQ 的待审问题主键。
+
+    已 ready 或租约未到期时返回 None。资源缺失抛出 LookupError，
+    审核状态或 FAQ 关联异常抛出 ReviewConflict；模型与向量同步在事务外完成。
+    """
     with get_session_factory().begin() as session:
         row = session.scalar(select(ReviewQueue).where(ReviewQueue.id == review_id).with_for_update())
         if row is None:
@@ -324,6 +415,14 @@ def claim_sync(review_id: str) -> tuple[str, dict[str, str | None]] | None:
 
 
 def sync_result(review_id: str, token: str, status: str, error: str | None = None) -> None:
+    """仅在租约令牌仍属于本次同步时写回结果并释放租约，过期调用不操作。
+
+    参数：
+        review_id：需要回填同步结果的审核记录主键。
+        token：claim_sync 返回的同步归属令牌。
+        status：同步后的 ingestion_status，由调用方确定。
+        error：可选的同步错误说明，原样保存。
+    """
     with get_session_factory().begin() as session:
         row = session.scalar(select(ReviewQueue).where(ReviewQueue.id == review_id).with_for_update())
         if row is None or row.sync_token != token:
@@ -335,7 +434,11 @@ def sync_result(review_id: str, token: str, status: str, error: str | None = Non
 
 
 def faq_vector_status(faq_id: str) -> str:
-    """只根据本 FAQ 当前有效块的实际状态报告线上是否可检索。"""
+    """只根据 FAQ 未作废块的实际向量状态报告 ready、manual_review 或 pending。
+
+    参数：
+        faq_id：正式 FAQ 主键，查询来源标识为 faq 加冒号再加该主键。
+    """
     with get_session_factory()() as session:
         statuses = list(session.scalars(select(KnowledgeChunk.vector_status).where(
             KnowledgeChunk.source_type == "faq", KnowledgeChunk.source_id == f"faq:{faq_id}",

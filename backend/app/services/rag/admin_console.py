@@ -41,11 +41,16 @@ _evaluation_contexts: dict[str, dict[str, Any]] = {}
 
 
 def _now() -> str:
+    """返回带 UTC 时区的当前 ISO 时间，统一用于任务与恢复记录时间戳。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _safe_error(exc: Exception) -> str:
-    """只返回固定安全建议；检索阶段来自受控字段，不暴露底层异常或 URL。"""
+    """把异常转为控制台安全提示，避免暴露底层连接地址或凭据。
+
+    参数：
+        exc：任务或快照读取时捕获的异常；受控业务异常保留原提示。
+    """
     if isinstance(exc, (AlreadyRunningError, EvaluationConfigurationError)):
         return str(exc)
     if isinstance(exc, RetrievalError):
@@ -69,6 +74,11 @@ def list_documents() -> list[str]:
 
 
 def _document_path(relative_name: str) -> Path:
+    """解析知识目录内的现有 Markdown 路径，越界、类型不符或不存在时拒绝。
+
+    参数：
+        relative_name：相对于配置知识目录的文档名称或子路径。
+    """
     root = rag_settings.knowledge_directory.resolve()
     path = (root / relative_name).resolve()
     if not path.is_relative_to(root) or path.suffix.lower() != ".md" or not path.is_file():
@@ -77,7 +87,11 @@ def _document_path(relative_name: str) -> Path:
 
 
 def preview_document(relative_name: str) -> dict[str, Any]:
-    """与正式导入共用解析和切块函数；整个预览不访问 MySQL 或 Milvus。"""
+    """使用正式导入的解析与切块规则返回预览，不访问 MySQL 或 Milvus。
+
+    参数：
+        relative_name：知识目录内待预览的 Markdown 相对路径，读取前会校验归属。
+    """
     from app.services.rag.knowledge import build_document_chunks, parse_markdown_document
 
     path = _document_path(relative_name)
@@ -106,6 +120,7 @@ def preview_document(relative_name: str) -> dict[str, Any]:
 
 
 def _health_url() -> tuple[str, int] | None:
+    """从已配置 HTTP 地址构造健康检查地址与端口，无有效协议或主机时返回 None。"""
     parsed = urlparse(rag_settings.embedding_base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
@@ -249,7 +264,12 @@ def overview() -> dict[str, Any]:
 
 
 def milvus_snapshot(limit: int = 20, offset: int = 0) -> dict[str, Any]:
-    """员工只读核对 Milvus 实际数据；回表状态只用于解释样本，不用于在线检索。"""
+    """只读获取 Milvus 样本并回查 MySQL 状态，依赖失败时返回安全错误摘要。
+
+    参数：
+        limit：本页最多读取的 Milvus 样本数。
+        offset：Milvus 样本分页的起始偏移量。
+    """
     from app.persistence.milvus.knowledge_store import KnowledgeVectorStore
 
     try:
@@ -299,7 +319,11 @@ def milvus_snapshot(limit: int = 20, offset: int = 0) -> dict[str, Any]:
 
 
 def mining_snapshot(limit: int = 30) -> dict[str, Any]:
-    """批次与候选的只读摘要，不回传源消息、会话原文或模型凭据。"""
+    """返回批次与分状态候选的只读摘要，不返回源消息或模型凭据。
+
+    参数：
+        limit：最近批次数及每种候选状态分别最多返回的记录数。
+    """
     from sqlalchemy import select
     from app.persistence.mysql.database import get_session_factory
     from app.persistence.mysql.models import ConversationMiningBatch, ConversationQaCandidate
@@ -347,7 +371,12 @@ def mining_snapshot(limit: int = 30) -> dict[str, Any]:
 
 
 def list_chunks(limit: int, offset: int) -> list[dict[str, Any]]:
-    """MySQL 是块状态与正文的权威来源，返回当前有效块供员工核对。"""
+    """从 MySQL 权威记录读取当前有效块，返回供员工核对的正文与状态。
+
+    参数：
+        limit：本页最多返回的知识块数。
+        offset：有效知识块分页的起始偏移量。
+    """
     rows = knowledge_repo.list_knowledge_chunks(limit=limit, offset=offset)
     return [
         {
@@ -368,6 +397,16 @@ def list_chunks(limit: int, offset: int) -> list[dict[str, Any]]:
 
 
 def _execute_job(kind: str, job: dict[str, Any], control: MiningRuntimeControl, relative_name: str | None) -> None:
+    """在后台执行已取得互斥锁的建库或评估任务，最终回写状态并释放锁。
+
+    任务异常转为安全提示；评估仅在允许写入后更新恢复记录，锁释放不依赖记录保存成功。
+
+    参数：
+        kind：已校验的任务类型，决定导入、挖掘、向量维护或评估分支。
+        job：当前进程共享的任务字典，进度、结果和结束状态写入其中。
+        control：启动时已取得控制台文件锁的运行控制对象，由本函数负责释放。
+        relative_name：单文档导入的相对路径；其他任务可为空。
+    """
     outcome = "failed"
     context = _evaluation_contexts.get(job["id"])
     try:
@@ -436,6 +475,11 @@ def _execute_job(kind: str, job: dict[str, Any], control: MiningRuntimeControl, 
                 }
 
             def persist_checkpoint(value: dict[str, Any]) -> None:
+                """保存完整评估执行单元的恢复记录，并标记本轮已获准写入。
+
+                参数：
+                    value：评估程序提交的可变恢复记录，保存前补充停止状态和更新时间。
+                """
                 # worker 严格兼容检查通过后才允许更新旧记录；失败不得损坏可恢复的原件。
                 with _lock:
                     value["status"] = "stopping" if context["stop"].is_set() else "running"
@@ -506,19 +550,39 @@ def _execute_job(kind: str, job: dict[str, Any], control: MiningRuntimeControl, 
 
 
 def _set_progress(job: dict[str, Any], note: str) -> None:
+    """在进程锁保护下更新任务的短进度文案。
+
+    参数：
+        job：需要公开进度的共享任务字典。
+        note：后台任务提交的进度说明，最多保留二百个字符。
+    """
     with _lock:
         job["progress"] = note[:200]
 
 
 def _set_evaluation_progress(job: dict[str, Any], completed: int, total: int) -> None:
-    """次数与阶段分开存储；计数不根据耗时估算，也不在单轮执行中虚增。"""
+    """单独更新已完成与总执行单元数，不按耗时估算或虚增计数。
+
+    参数：
+        job：需要更新评估进度的共享任务字典。
+        completed：评估程序确认已经完整完成的执行单元数。
+        total：本轮评估计划执行的单元总数。
+    """
     with _lock:
         job["evaluationProgress"] = {"completed": completed, "total": total}
 
 
 def start_job(kind: str, relative_name: str | None = None,
               evaluation_action: str | None = None) -> dict[str, Any]:
-    """跨进程单任务锁；评估必须显式 restart/resume，只有拿锁成功才能丢弃旧进度。"""
+    """校验请求、取得跨进程单任务锁并启动后台线程，返回任务快照。
+
+    评估须明确选择重启或恢复；只有成功持锁才可覆盖旧进度。线程启动失败会清理内存状态并释放锁。
+
+    参数：
+        kind：受支持的建库、审核归并、向量维护或评估任务类型。
+        relative_name：单文档导入的知识目录相对路径，其他任务无需提供。
+        evaluation_action：评估的 restart 或 resume 选择；非评估任务必须为空。
+    """
     if kind not in _JOB_TYPES:
         raise ValueError("不支持的任务类型")
     is_evaluation = kind in MODES
@@ -567,6 +631,7 @@ def start_job(kind: str, relative_name: str | None = None,
         del _jobs[_MAX_HISTORY:]
 
     def worker() -> None:
+        """先登记任务开始状态，再执行闭包中已持锁的任务；执行函数负责最终释放锁。"""
         with _lock:
             job["status"] = "stopping" if is_evaluation and _evaluation_contexts[job["id"]]["stop"].is_set() else "running"
             job["startedAt"] = _now()
@@ -584,12 +649,17 @@ def start_job(kind: str, relative_name: str | None = None,
 
 
 def list_jobs() -> list[dict[str, Any]]:
+    """在进程锁保护下返回当前进程任务历史的浅拷贝列表。"""
     with _lock:
         return [dict(job) for job in _jobs]
 
 
 def stop_evaluation(job_id: str) -> dict[str, Any]:
-    """只请求评估协作停止；当前完整执行单元保存后退出，退出前持续占用锁。"""
+    """请求评估协作停止，当前完整执行单元保存后才退出并释放任务锁。
+
+    参数：
+        job_id：当前 API 进程内尚未结束且报告尚未提交的评估任务标识。
+    """
     with _lock:
         job = next((item for item in _jobs if item["id"] == job_id), None)
         if job is None:

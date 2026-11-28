@@ -1,3 +1,5 @@
+"""检查模型配置并创建客服答复模型和结构化意图识别模型。"""
+
 from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
@@ -31,6 +33,11 @@ def create_models(
 
     沿用思考模式与 Langfuse usage 设置；评估模式额外开启答复 usage，
     但不在这里放宽工具写入权限。客户端创建不发起模型请求。
+
+    参数：
+        evaluation：评估运行配置；非空时额外请求流式用量统计，不改变工具写入权限。
+
+    返回流式答复客户端与绑定 JSON 响应格式的非流式模型。
     """
     kwargs: dict[str, Any] = {
         "model": settings.openai_model,

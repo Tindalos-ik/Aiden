@@ -25,10 +25,16 @@ RULES = {
 
 
 class RulePredictor:
+    """通过固定关键词生成可审计的二值分类基线，不提供概率解释。"""
     taxonomy_version = TAXONOMY_VERSION
     model_version = 'rules-' + fingerprint({'rules':RULES,'taxonomy':load_taxonomy()})
     audit_metadata = {'rules':RULES,'score_kind':'binary_keyword_indicator_not_probability','limitations':['不理解完整否定/引用/上下文','关键词遗漏、同形歧义需人工复核','不用于生产批量替代编码器']}
     def predict_batch(self, texts):
+        """脱敏后匹配主题关键词，具体主题命中时移除 other，并返回逐条预测。
+
+        参数：
+            texts：按输出顺序排列的用户原始问题序列。
+        """
         result = []
         for raw in texts:
             text = prepare_input(raw)
@@ -51,6 +57,14 @@ class LLMPredictor:
     """调用者显式提供模型和端点，禁止隐式继承线上密钥或自动调用。"""
     taxonomy_version = TAXONOMY_VERSION
     def __init__(self, *, model, base_url, api_key, allow_paid=False):
+        """验证付费授权，创建无自动重试的客户端并记录固定提示配置。
+
+        参数：
+            model：调用者显式选择的远端模型名称。
+            base_url：调用者显式提供的模型服务端点。
+            api_key：该端点的访问密钥，不隐式读取线上密钥。
+            allow_paid：是否明确允许产生远端调用费用，未授权时抛出 ValueError。
+        """
         if not allow_paid:
             raise ValueError('explicit --allow-paid authorization required')
         if not all((model, base_url, api_key)):
@@ -62,6 +76,13 @@ class LLMPredictor:
         self.audit = []
         self.audit_metadata = {'system_prompt':SYSTEM_PROMPT,'parameters':self.parameters,'base_url':base_url,'max_retries':0}
     def predict_batch(self, texts):
+        """逐条调用固定提示分类，验证标签与状态并保存耗时和用量审计。
+
+        参数：
+            texts：待脱敏并发送给模型的原始问题序列。
+
+        返回原始预测列表；非法响应或远端调用异常直接向上传播。
+        """
         result = []
         for text in texts:
             start = time.perf_counter()

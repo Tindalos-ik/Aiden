@@ -1,3 +1,5 @@
+"""组装客服状态图，串联上下文、逐项路由、受控工具、证据审核与答复保存。"""
+
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -16,7 +18,13 @@ from app.config.settings import settings
 
 
 def build_support_graph(*, evaluation: dict[str, Any] | None = None):
-    """构建真实客服图；评估只替换历史/保存边界，默认禁止业务写工具。"""
+    """构建并编译客服图，按配置为整条执行链绑定观测回调。
+
+    参数：
+        evaluation：评估运行配置；非空时替换历史与保存边界，默认禁止业务写工具。
+
+    返回可执行图；构建模型客户端但不在此处执行对话。
+    """
     model, json_model = create_models(evaluation=evaluation)
     # 分开的 ToolNode 让一次通过校验的调用只能到达对应工具。
     tool_nodes = {
@@ -32,11 +40,19 @@ def build_support_graph(*, evaluation: dict[str, Any] | None = None):
     generate = make_generate(model)
 
     def route_after_intent(state: SupportState) -> str:
-        """没有可执行工具的项也进入收尾，保留它在最终答复中的位置。"""
+        """按当前项的工具权限选择派发或收尾节点。
+
+        参数：
+            state：当前诉求的图状态，读取 allowed_tools 判断是否有可执行工具。
+        """
         return "dispatch_tool_call" if state.get("allowed_tools") else "finish_request"
 
     def route_dispatched_tool(state: SupportState) -> str:
-        """只把服务端构造且位于静态映射中的工具调用交给对应 ToolNode。"""
+        """让缓存命中进入结果处理，否则仅路由静态映射中的唯一工具。
+
+        参数：
+            state：派发后的状态，包含缓存命中标志和服务端工具白名单。
+        """
         if state.get("cached_tool_hit"):
             return "after_tools"
         allowed_names = state.get("allowed_tools", [])
@@ -45,7 +61,11 @@ def build_support_graph(*, evaluation: dict[str, Any] | None = None):
         return tools._TOOL_NODE_BY_NAME.get(allowed_names[0], "finish_request")
 
     def route_after_tools(state: SupportState) -> str:
-        """列表选择核验可继续查询；其余结果先做知识校验再收尾当前项。"""
+        """继续执行核单后的工具，或将知识结果交给证据审核后收尾。
+
+        参数：
+            state：工具执行后的状态，包含后续权限及当前项的消息起点。
+        """
         if state.get("allowed_tools"):
             return "dispatch_tool_call"
         return "assess_knowledge" if _faq_tool_payload(
@@ -53,6 +73,11 @@ def build_support_graph(*, evaluation: dict[str, Any] | None = None):
         ) else "finish_request"
 
     def route_next_request(state: SupportState) -> str:
+        """有未处理诉求时继续路由，否则生成整轮回答。
+
+        参数：
+            state：保存诉求列表及当前处理索引的图状态。
+        """
         return "route_intent" if state.get("request_index", 0) < len(state.get("requests", [])) else "generate"
 
     graph = StateGraph(SupportState)

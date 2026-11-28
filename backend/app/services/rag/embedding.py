@@ -3,9 +3,8 @@
 按 OpenAI 兼容的 `/v1/embeddings` 协议访问向量服务（可以是本地私有化部署的服务，也可以是
 内网网关），调用方只拿到 Python 列表，不持有任何数据库会话。
 
-维度以 **实际模型输出** 为准：构造时带上配置中的期望维度，首次响应如果与期望不一致就直接
-报错，而不是把不匹配的向量写进 Milvus —— Milvus 集合一旦按错误维度建好，后续写入会持续
-失败，早失败比晚失败便宜得多。
+维度以实际模型输出为准：构造时保存配置中的期望维度，每批响应逐条校验；不一致立即报错，
+不把结果交给后续 Milvus 写入。这里只校验输出数量和维度，不创建集合或修改数据库。
 """
 
 from __future__ import annotations
@@ -39,6 +38,15 @@ class EmbeddingClient:
         expected_dimension: int | None = None,
         batch_size: int | None = None,
     ) -> None:
+        """按显式配置或 RAG 配置建立客户端；地址缺失时抛 EmbeddingError。
+
+        参数：
+            base_url：OpenAI 兼容向量接口地址；未提供时读取向量服务配置。
+            api_key：接口鉴权密钥；未配置时使用 SDK 所需的非空占位值。
+            model：请求使用的模型名称；未提供时读取配置。
+            expected_dimension：每条输出向量必须满足的维度；未提供时读取配置。
+            batch_size：单次请求的文本条数；未提供时读取配置。
+        """
         self._base_url = (base_url or rag_settings.embedding_base_url).rstrip("/")
         self._model = model or rag_settings.embedding_model
         self._expected_dimension = expected_dimension or rag_settings.embedding_dimension
@@ -69,6 +77,9 @@ class EmbeddingClient:
 
         输入文本为 `build_embedding_text` 的产物；返回顺序与输入严格一致，长度也必须一致。
         任何维度不符或条数不符都会抛错，避免“错位回填”污染向量库。
+
+        参数：
+            texts：已按向量模板拼接的文本列表；空列表直接返回空结果。
         """
         if not texts:
             return []

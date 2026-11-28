@@ -18,7 +18,12 @@ DEMO_USERS = (
 
 
 def password_hash(password: str, salt: str) -> str:
-    """使用 PBKDF2-SHA256 计算演示账号密码摘要，不保存或回显明文密码。"""
+    """使用 PBKDF2-SHA256 返回演示账号密码摘要，不保存或回显明文密码。
+
+    参数：
+        password：待摘要的演示账号明文密码。
+        salt：十六进制编码的随机密码盐，计算前转换成字节。
+    """
     return hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), bytes.fromhex(salt), 180_000
     ).hex()
@@ -29,6 +34,8 @@ def initialize_demo_users() -> tuple[int, int]:
 
     已有账号必须同时匹配 ID、邮箱、姓名和普通用户角色，且已存在密码盐与密码哈希，
     才会被视为已经初始化。现有密码不重新生成或覆盖。
+
+    返回新增账号数和保持不变账号数；身份冲突时抛出 RuntimeError。
     """
     added = 0
     unchanged = 0

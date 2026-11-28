@@ -26,11 +26,23 @@ TICKET_TRANSITIONS = {"open": {"in_progress"}, "in_progress": {"resolved", "clos
 
 
 def _iso(value: Any) -> str | None:
+    """把可空时间格式化为带 Z 后缀的字符串。
+
+    参数：
+        value：按 UTC 约定保存的时间对象；None 返回 None。
+    """
     return f"{value.isoformat()}Z" if value is not None else None
 
 
 def _request_data(row: AfterSaleRequest, order_no: str | None,
                   products: list[dict[str, Any]]) -> dict[str, Any]:
+    """组合申请行、公开订单号与商品快照，返回前端申请字典。
+
+    参数：
+        row：待序列化的售后申请实体。
+        order_no：已验证同用户归属的公开订单号，缺失时可为空。
+        products：对应订单行的购买快照列表。
+    """
     return {
         "id": row.id, "requestNo": row.request_no, "userId": row.user_id,
         "orderId": row.order_id, "orderNo": order_no, "orderItemId": row.order_item_id,
@@ -46,6 +58,12 @@ def _request_data(row: AfterSaleRequest, order_no: str | None,
 
 
 def _ticket_data(row: Ticket, request: dict[str, Any] | None) -> dict[str, Any]:
+    """组合工单与可选售后上下文，返回前端工单字典。
+
+    参数：
+        row：待序列化的工单实体。
+        request：同用户关联申请的字典，缺失时商品与订单信息留空。
+    """
     return {
         "id": row.id, "ticketNo": row.ticket_no, "userId": row.user_id,
         "conversationId": row.conversation_id, "issueType": row.issue_type,
@@ -63,7 +81,12 @@ def _ticket_data(row: Ticket, request: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def requests_data(session: Session, rows: list[AfterSaleRequest]) -> list[dict[str, Any]]:
-    """批量读取同用户订单的购买快照；旧订单级申请保留全部商品。"""
+    """批量读取同用户订单的购买快照；旧订单级申请保留全部商品，按输入顺序返回。
+
+    参数：
+        session：调用方管理的数据库会话。
+        rows：需要转换的申请实体列表，空列表不查询。
+    """
     if not rows:
         return []
     contexts: dict[str, tuple[str, list[dict[str, Any]]]] = {}
@@ -87,11 +110,22 @@ def requests_data(session: Session, rows: list[AfterSaleRequest]) -> list[dict[s
 
 
 def request_data(session: Session, row: AfterSaleRequest) -> dict[str, Any]:
+    """返回单个申请的前端字典，商品快照沿用批量读取规则。
+
+    参数：
+        session：用于读取订单和商品快照的数据库会话。
+        row：待转换的售后申请实体。
+    """
     return requests_data(session, [row])[0]
 
 
 def tickets_data(session: Session, rows: list[Ticket]) -> list[dict[str, Any]]:
-    """工单仅通过同用户的申请关联商品，不受售后列表分页影响。"""
+    """仅通过同用户申请关联商品，按工单输入顺序返回，不依赖售后列表分页。
+
+    参数：
+        session：当前事务会话，关联值取自实体以兼容未自动刷新的变更。
+        rows：需要转换的工单实体列表。
+    """
     if not rows:
         return []
     # 使用当前事务内的关联值，兼容 autoflush=False 下刚关联申请的状态流转响应。
@@ -106,10 +140,22 @@ def tickets_data(session: Session, rows: list[Ticket]) -> list[dict[str, Any]]:
 
 
 def ticket_data(session: Session, row: Ticket) -> dict[str, Any]:
+    """返回单个工单及其同用户申请上下文。
+
+    参数：
+        session：用于加载关联申请和商品的数据库会话。
+        row：待转换的工单实体。
+    """
     return tickets_data(session, [row])[0]
 
 
 def _active_policies(session: Session, kind: str) -> list[Policy]:
+    """按申请种类匹配当前有效政策，返回最近生效的至多五条。
+
+    参数：
+        session：当前只读数据库会话。
+        kind：REQUEST_TYPES 支持的退款、退货或换货英文标识。
+    """
     now = utc_now_naive()
     name = REQUEST_TYPES[kind]
     return list(session.scalars(select(Policy).where(
@@ -121,13 +167,27 @@ def _active_policies(session: Session, kind: str) -> list[Policy]:
 
 
 def policy_snapshot(policy: Policy) -> str:
-    """绑定商家政策完整内容与生效边界，同 ID 原地更新也必须重新确认。"""
+    """计算政策内容、版本及生效边界的摘要，同 ID 修改后也须重新确认。
+
+    参数：
+        policy：需要生成确认快照摘要的商家政策实体。
+    """
     fields = [policy.id, policy.policy_key, policy.name, policy.version, policy.content,
               bool(policy.is_active), _iso(policy.effective_from), _iso(policy.effective_until)]
     return sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def _link_ticket(session: Session, user_id: str, ticket_no: str, request_id: str) -> None:
+    """锁定本人公开工单并关联申请；已有其他关联时抛出 ValueError。
+
+    参数：
+        session：调用方事务会话，本函数不提交。
+        user_id：工单必须属于的用户主键。
+        ticket_no：需要关联的公开工单编号。
+        request_id：目标申请主键，由调用方负责确认其归属。
+
+    工单缺失时抛出 LookupError。
+    """
     ticket = session.scalar(select(Ticket).where(
         Ticket.ticket_no == ticket_no, Ticket.user_id == user_id).with_for_update())
     if ticket is None:
@@ -138,7 +198,14 @@ def _link_ticket(session: Session, user_id: str, ticket_no: str, request_id: str
 
 
 def preview_request(session: Session, user_id: str, order_no: str, kind: str) -> dict[str, Any]:
-    """返回本人订单行与适用政策；提交时重新核验，预览本身不授权写入。"""
+    """返回本人订单行与适用政策；预览不授权写入，类型或订单不符时抛出异常。
+
+    参数：
+        session：调用方管理的数据库会话。
+        user_id：订单所有者主键。
+        order_no：需要申请售后的公开订单号。
+        kind：退款、退货或换货的英文类型标识。
+    """
     if kind not in REQUEST_TYPES:
         raise ValueError("不支持的申请类型")
     order = session.scalar(select(Order).where(Order.user_id == user_id, Order.order_no == order_no))
@@ -161,7 +228,25 @@ def submit_request(
     confirmed: bool, policy_snapshot_value: str, source_ticket_no: str | None = None,
     confirmation_message_id: str | None = None,
 ) -> tuple[AfterSaleRequest, bool]:
-    """服务端复核订单、商品、政策与确认，并锁定用户行防止并发重复申请。"""
+    """在调用方事务内锁用户与政策，复核归属和确认后创建 pending 申请。
+
+    参数：
+        session：由调用方负责提交或回滚的事务会话。
+        user_id：申请用户主键，锁定该用户行以串行处理并发申请。
+        order_no：必须属于该用户的公开订单号。
+        order_item_id：必须属于该订单的商品行主键。
+        request_type：REQUEST_TYPES 支持的申请类型。
+        reason：申请原因，去除两端空白后须为 1 至 2000 字符。
+        policy_reference：用户确认的政策主键，不接受 FAQ 代替授权。
+        submission_key：最长 100 字符的非空幂等键，同用户重用时申请字段必须一致。
+        confirmed：用户是否明确确认提交，须为真。
+        policy_snapshot_value：确认时政策摘要，须与当前有效政策一致。
+        source_ticket_no：可选本人公开工单号，成功或复用申请时关联该工单。
+        confirmation_message_id：可选当前 streaming 助手消息主键；提供时核验上一轮确认阶段与用户原文。
+
+    返回申请实体及是否复用已有申请。订单、商品缺失抛出 LookupError；
+    内容、状态、政策或确认不符抛出 ValueError。退款不在此执行外部支付操作。
+    """
     if not confirmed or request_type not in REQUEST_TYPES:
         raise ValueError("请先确认申请类型及提交意愿")
     if not reason.strip() or len(reason.strip()) > 2000:
@@ -247,6 +332,19 @@ def submit_request(
 
 def change_request(session: Session, request_id: str, actor_id: str, status: str,
                    note: str = "", *, user_cancel: bool = False) -> AfterSaleRequest:
+    """锁定申请并按状态表推进，保存相应操作者与时间，不自行提交事务。
+
+    参数：
+        session：调用方负责提交或回滚的事务会话。
+        request_id：目标售后申请主键。
+        actor_id：操作人主键；用户取消时必须是申请所有者，员工身份由上层验证。
+        status：目标状态，须满足 REQUEST_TRANSITIONS 及申请类型限制。
+        note：处理说明；拒绝、处理中和完成状态要求非空。
+        user_cancel：是否按用户取消路径验证归属，只允许转 cancelled。
+
+    返回更新实体；缺失或用户归属不符抛出 LookupError，非法转换抛出 ValueError。
+    退款只允许等待外部退款，不能在此标为 processing 或 completed。
+    """
     row = session.scalar(select(AfterSaleRequest).where(AfterSaleRequest.id == request_id).with_for_update())
     if row is None or (user_cancel and row.user_id != actor_id):
         raise LookupError("申请不存在")
@@ -272,6 +370,18 @@ def change_request(session: Session, request_id: str, actor_id: str, status: str
 
 def change_ticket(session: Session, ticket_id: str, actor_id: str, status: str,
                   note: str = "", after_sale_request_id: str | None = None) -> Ticket:
+    """锁定工单并核验接手员工后推进状态，解决时向同用户会话追加完成提醒。
+
+    参数：
+        session：调用方管理的事务会话，本函数不提交。
+        ticket_id：需要变更的工单主键。
+        actor_id：操作员工主键；首次接手后只有该员工可继续处理。
+        status：目标状态，须满足 TICKET_TRANSITIONS。
+        note：本次处理结果；解决或关闭时须有本次或已有说明。
+        after_sale_request_id：可选同用户售后申请主键，不能替换已有其他申请关联。
+
+    返回更新实体；资源缺失抛出 LookupError，状态、归属或说明冲突抛出 ValueError。
+    """
     row = session.scalar(select(Ticket).where(Ticket.id == ticket_id).with_for_update())
     if row is None:
         raise LookupError("工单不存在")

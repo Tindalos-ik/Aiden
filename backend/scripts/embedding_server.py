@@ -49,6 +49,9 @@ def _l2_normalize(vector: list[float]) -> list[float]:
     """把向量缩放到单位长度；零向量原样返回，避免除零。
 
     归一化在服务侧统一完成，应用侧不必再关心模型是否自带归一化，Milvus 用 COSINE 距离即可。
+
+    参数：
+        vector：待归一化的浮点向量，空向量也按零范数处理。
     """
     norm = sum(value * value for value in vector) ** 0.5
     if norm == 0:
@@ -70,6 +73,14 @@ class EmbeddingBackend:
         use_fp16: bool = False,
         max_length: int | None = None,
     ) -> None:
+        """保存推理配置并立即加载指定模型，维度待首次编码后探测。
+
+        参数：
+            model_name：远程模型标识或本地权重路径。
+            device：显式推理设备；为空时由模型库选择设备。
+            use_fp16：是否为 M3 模型启用半精度推理。
+            max_length：编码时的最大 token 数；为空时按模型类别使用默认值。
+        """
         self.model_name = model_name
         self.device = device
         self.use_fp16 = use_fp16
@@ -78,7 +89,11 @@ class EmbeddingBackend:
         self._model = self._load(model_name)
 
     def _load(self, model_name: str) -> Any:
-        """加载模型权重；M3 与普通 BGE 用不同的类，但对外接口一致。"""
+        """加载模型权重；M3 与普通 BGE 使用不同的模型类，返回模型实例。
+
+        参数：
+            model_name：用于判断模型类别并传给加载器的模型名或本地路径。
+        """
         from FlagEmbedding import BGEM3FlagModel, FlagModel
 
         is_m3 = M3_MODEL_MARKER in model_name.lower()
@@ -98,6 +113,10 @@ class EmbeddingBackend:
 
         向量统一做 L2 归一化，配合 Milvus 的 COSINE 距离使用：归一化后余弦相似度等价于内积，
         不同模型的向量尺度差异也不会影响检索排序。批大小只影响显存/内存占用，不影响单条结果。
+
+        参数：
+            texts：按返回顺序排列的待编码文本列表，空列表直接返回空结果。
+            batch_size：模型每批编码的文本数量。
         """
         if not texts:
             return []
@@ -129,7 +148,11 @@ class EmbeddingBackend:
 
 
 def build_app(backend: EmbeddingBackend) -> Any:
-    """构造 FastAPI 应用，暴露 OpenAI 兼容的 embeddings 接口。"""
+    """构造并返回提供健康检查、模型列表及嵌入接口的 FastAPI 应用。
+
+    参数：
+        backend：已加载模型的编码后端，由所有请求共享。
+    """
     from fastapi import FastAPI
 
     app = FastAPI(title="Aiden local embedding server", version="1.0")
@@ -153,6 +176,11 @@ def build_app(backend: EmbeddingBackend) -> Any:
 
         响应结构与 OpenAI 一致：`data[i].index` 必须与请求顺序对应，应用侧依赖该字段排序，
         因此这里显式写入序号，不做并行乱序返回。
+
+        参数：
+            request：请求体，input 提供文本，model 可覆盖响应中的模型名称。
+
+        usage 中 prompt_tokens 使用字符数表示，并非分词器测得的 token 用量。
         """
         texts = [request.input] if isinstance(request.input, str) else list(request.input)
         vectors = backend.encode(texts, batch_size=app.state.batch_size)
@@ -172,7 +200,11 @@ def build_app(backend: EmbeddingBackend) -> Any:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """解析启动参数。"""
+    """解析模型、监听地址、设备、精度、长度与批大小，返回参数对象。
+
+    参数：
+        argv：待解析的启动参数；为 None 时读取当前进程参数。
+    """
     parser = argparse.ArgumentParser(description="本地 OpenAI 兼容 embedding 服务")
     parser.add_argument("--model", default="BAAI/bge-m3", help="模型名或本地权重路径")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
@@ -185,7 +217,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """启动服务。"""
+    """加载模型并通过 Uvicorn 启动服务；服务正常结束后返回 0。
+
+    参数：
+        argv：模型与服务启动参数；为 None 时使用当前进程参数。
+    """
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"

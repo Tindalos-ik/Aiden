@@ -8,8 +8,6 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
-from alembic import command
-from alembic.config import Config
 from dotenv import load_dotenv
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -27,23 +25,26 @@ from app.persistence.mysql.service_workflow import (  # noqa: E402
     change_request, change_ticket, policy_snapshot, preview_request, submit_request,
 )
 from app.services.tools.after_sale_submit import submit_after_sale  # noqa: E402
+from scripts.init_database import initialize_database  # noqa: E402
 
 
 class ServiceWorkflowTests(unittest.TestCase):
+    """以独立测试库覆盖售后申请、员工处理、工单及对话授权。"""
     @classmethod
     def setUpClass(cls):
+        """暂存原数据库地址，切换到专用测试库并按最终 ORM 模型创建表。"""
         cls.original_url = os.environ["DATABASE_URL"]
         os.environ["DATABASE_URL"] = make_url(cls.original_url).set(
             database="aiden_service_flow_test").render_as_string(hide_password=False)
-        config = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
-        config.set_main_option("script_location", os.path.join(os.path.dirname(__file__), "..", "alembic"))
-        command.upgrade(config, "head")
+        initialize_database()
 
     @classmethod
     def tearDownClass(cls):
+        """恢复原数据库环境变量；测试库内的数据不在此处删除。"""
         os.environ["DATABASE_URL"] = cls.original_url
 
     def setUp(self):
+        """在事务中创建本用例独有的用户、订单、政策、会话及双方工单。"""
         suffix = uuid4().hex[:10]
         with get_session_factory().begin() as session:
             owner = User(name="申请用户", email=f"owner-{suffix}@test.invalid", role="user")
@@ -84,6 +85,18 @@ class ServiceWorkflowTests(unittest.TestCase):
 
     def submit(self, *, key=None, user=None, reason="商品故障", item=None, policy=None, kind="refund",
                confirmed=True, ticket=None):
+        """在独立事务内提交售后申请，返回申请主键、业务编号及重复提交标记。
+
+        参数：
+            key：提交幂等键，未提供时生成新键。
+            user：申请用户标识，未提供时使用订单所有者。
+            reason：提交的售后原因，可传空白以测试校验。
+            item：订单项标识，未提供时使用测试订单项。
+            policy：政策标识，未提供时使用测试退款政策；不存在时使用无效快照。
+            kind：申请类型，默认为退款，也用于测试退货和换货。
+            confirmed：是否明确确认提交，用于验证确认必填约束。
+            ticket：需要关联的来源工单业务编号，默认不关联。
+        """
         with get_session_factory().begin() as session:
             selected_policy = session.get(Policy, policy or self.policy_id)
             row, repeated = submit_request(
@@ -97,6 +110,7 @@ class ServiceWorkflowTests(unittest.TestCase):
             return row.id, row.request_no, repeated
 
     def test_first_submission_and_missing_information(self):
+        """验证申请预览、必填信息拒绝，以及首次提交生成待审核申请。"""
         with get_session_factory()() as session:
             preview = preview_request(session, self.owner, self.order_no, "refund")
             self.assertEqual(preview["items"][0]["id"], self.item_id)
@@ -111,6 +125,7 @@ class ServiceWorkflowTests(unittest.TestCase):
             self.assertEqual(session.get(AfterSaleRequest, request_id).status, "pending")
 
     def test_user_cancel_repeat_and_concurrent_submission(self):
+        """验证同键及不同键的活动申请复用、用户取消和取消后新键重新申请。"""
         key = uuid4().hex
         first = self.submit(key=key)
         self.assertEqual(self.submit(key=key), (first[0], first[1], True))
@@ -124,6 +139,7 @@ class ServiceWorkflowTests(unittest.TestCase):
         self.assertNotEqual(self.submit()[0], first[0])
 
     def test_parallel_requests_create_only_one_active_application(self):
+        """验证两个并发事务最终只产生一个同订单项的待处理申请。"""
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: self.submit(), range(2)))
         self.assertEqual(results[0][0], results[1][0])
@@ -134,6 +150,7 @@ class ServiceWorkflowTests(unittest.TestCase):
                 AfterSaleRequest.status == "pending")))), 1)
 
     def test_legacy_order_level_request_is_not_duplicated(self):
+        """验证历史订单级活动申请会被复用，不被新的订单项申请重复创建。"""
         with get_session_factory().begin() as session:
             order = session.scalar(select(Order).where(Order.order_no == self.order_no))
             legacy = AfterSaleRequest(request_no=f"AS-LEGACY-{uuid4().hex[:12]}",
@@ -148,6 +165,7 @@ class ServiceWorkflowTests(unittest.TestCase):
         self.assertTrue(repeated)
 
     def test_return_exchange_and_cross_type_conflict(self):
+        """验证活动售后类型互斥，退货完成后可新建换货，且记录员工处理人。"""
         return_id, _, _ = self.submit(kind="return", policy=self.return_policy_id)
         with self.assertRaises(ValueError):
             self.submit(kind="exchange", policy=self.exchange_policy_id)
@@ -163,6 +181,7 @@ class ServiceWorkflowTests(unittest.TestCase):
         self.assertFalse(repeated)
 
     def test_cross_user_access_and_staff_permission(self):
+        """验证其他用户不能预览或取消申请，用户身份也不能访问员工接口。"""
         request_id, _, _ = self.submit()
         with get_session_factory()() as session:
             with self.assertRaises(LookupError):
@@ -179,6 +198,7 @@ class ServiceWorkflowTests(unittest.TestCase):
             app.dependency_overrides.clear()
 
     def test_staff_review_external_refund_and_invalid_transitions(self):
+        """验证员工列表含商品及政策依据，退款审核留痕且不能伪称外部退款完成。"""
         request_id, _, _ = self.submit()
         client = TestClient(app)
         app.dependency_overrides[current_identity] = lambda: {"id": self.staff, "role": "staff"}
@@ -204,6 +224,7 @@ class ServiceWorkflowTests(unittest.TestCase):
                 change_request(session, request_id, self.staff, "completed", "款项已退")
 
     def test_ticket_accept_process_close_and_link_application(self):
+        """验证关联申请、接单、解决及关闭均记录处理人，并拒绝越权和逆向流转。"""
         request_id, _, _ = self.submit(ticket=self.ticket_no)
         with get_session_factory().begin() as session:
             row = change_ticket(session, self.ticket_id, self.staff, "in_progress")
@@ -223,6 +244,7 @@ class ServiceWorkflowTests(unittest.TestCase):
                 change_ticket(session, self.ticket_id, self.staff, "in_progress")
 
     def test_ticket_and_application_link_must_share_owner(self):
+        """验证申请与工单必须属于同一用户，关联失败不留下跨用户关联。"""
         with self.assertRaises(LookupError):
             self.submit(ticket=self.other_ticket_no)
         request_id, _, _ = self.submit()
@@ -234,6 +256,7 @@ class ServiceWorkflowTests(unittest.TestCase):
             self.assertIsNone(session.get(Ticket, self.other_ticket_id).after_sale_request_id)
 
     def test_dialogue_requires_saved_policy_and_exact_confirmation(self):
+        """验证对话工具要求已保存政策快照和准确确认原文，重复提交仍保持幂等。"""
         now = utc_now_naive()
         with get_session_factory().begin() as session:
             snapshot = policy_snapshot(session.get(Policy, self.policy_id))
@@ -251,6 +274,7 @@ class ServiceWorkflowTests(unittest.TestCase):
             session.flush()
             current_id, user_id = current.id, user.id
         def invoke():
+            """以当前消息和既有政策快照调用真实提交工具，返回解析后的响应。"""
             return json.loads(submit_after_sale.func(
                 order_no=self.order_no, reason="商品故障", policy_id=self.policy_id,
                 policy_snapshot=snapshot,

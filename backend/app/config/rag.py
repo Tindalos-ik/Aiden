@@ -32,7 +32,12 @@ class EvaluationConfigurationError(ValueError):
 
 
 def _env_int(name: str, default: int) -> int:
-    """读取整数环境变量；为空时使用默认值，非法值直接报错而不是静默取默认。"""
+    """读取整数环境变量；空值使用默认值，非整数抛出 ValueError。
+
+    参数：
+        name：要读取的环境变量名称。
+        default：环境变量缺失或去空白后为空时使用的整数。
+    """
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
@@ -40,7 +45,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_float(name: str, default: float) -> float:
-    """读取浮点环境变量；用于长度估算比例这类可调参数。"""
+    """读取浮点环境变量；空值使用默认值，非法数字抛出 ValueError。
+
+    参数：
+        name：长度估算比例、超时或检索阈值等配置对应的环境变量名称。
+        default：环境变量缺失或去空白后为空时使用的浮点值。
+    """
     raw = os.getenv(name, "").strip()
     if not raw:
         return default

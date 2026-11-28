@@ -1,3 +1,5 @@
+"""逐项生成客服答复，核验引用编号，并汇总人工请求、检索快照与退款待确认状态。"""
+
 import json
 import re
 from typing import Any
@@ -21,14 +23,22 @@ from app.config.settings import settings
 
 
 def _edge_ordered_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """最高相关放开头，次高相关放结尾，降低长上下文中段的信息损失。"""
+    """将最高相关结果放开头、次高放结尾，降低长上下文中段的信息损失。
+
+    参数：
+        results：已按相关度排序的证据列表；少于三项时原样返回，否则仅调整排列顺序。
+    """
     if len(results) < 3:
         return results
     return [results[0], *results[2:], results[1]]
 
 
 def _display_text(content: Any) -> str:
-    """只展示正文文本块；推理、工具调用和其他内部块不属于客服答复。"""
+    """提取可展示正文，忽略推理、工具调用及其他内部内容块。
+
+    参数：
+        content：模型响应内容，支持字符串及包含字符串或 text、output_text 块的列表。
+    """
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -44,14 +54,38 @@ def _display_text(content: Any) -> str:
 
 
 def make_generate(model: Runnable[LanguageModelInput, BaseMessage]) -> StateNode[SupportState, None]:
-    """绑定流式答复模型，按单项证据生成并核验全轮引用。"""
+    """绑定流式模型，创建逐项答复生成与全轮引用核验节点。
+
+    参数：
+        model：输出客服正文的可运行模型，使用 astream 发送文本增量。
+    """
     async def generate(state: SupportState) -> dict[str, Any]:
-        """逐项生成并组合答复，单项失败不影响其他项；引用按全轮重新编号。"""
+        """组合各项受控答复或模型正文，核验引用并返回待保存的整轮结果。
+
+        参数：
+            state：含逐项结果、工具证据和会话消息的图状态。
+
+        发送正文增量及核验进度；保存用正文可能在引用核验后替换已流出的草稿。
+        返回回答、实际引用、知识不足记录、检索快照与跨轮退款状态，不在此处写数据库。
+        """
         async def emit(text: str) -> None:
+            """发送非空正文增量，供流式接口实时展示。
+
+            参数：
+                text：要追加到当前客服答复的可见文本。
+            """
             if text:
                 await adispatch_custom_event("support_answer_delta", {"text": text})
 
         async def stream_reply(messages: list[BaseMessage], intent: str) -> str:
+            """流式调用模型并汇总可见文本，保留意图对应的用量归属。
+
+            参数：
+                messages：本项专用提示与证据消息，不混入其他诉求的工具结果。
+                intent：当前项的意图类别，观测开启时用于用量元数据和运行名称。
+
+            返回去除首尾空白的完整正文；调用或事件发送异常交由上层处理。
+            """
             parts: list[str] = []
             async for chunk in model.astream(messages, config=(
                 {
@@ -143,6 +177,8 @@ def make_generate(model: Runnable[LanguageModelInput, BaseMessage]) -> StateNode
             if not reply:
                 evidence = []
                 local_citations = item.get("citations", [])
+                # 每项证据保留本地编号；偏移量接在此前实际采用的最大编号之后，
+                # 改写给模型的证据编号后再检查其引用，避免跨诉求指向错误来源。
                 offset = max((int(row["number"]) for row in all_citations), default=0)
                 for tool_result in tools:
                     payload = dict(tool_result["payload"])

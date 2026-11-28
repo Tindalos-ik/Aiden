@@ -27,12 +27,24 @@ _dataset_validation_lock = threading.Lock()
 _active_job: dict[str, Any] | None = None
 
 def artifact_signature(directory: Path) -> tuple:
-    """运行期间以完整文件清单阻断部署变动；加载时仍核验每份文件的hash。"""
+    """生成完整文件清单签名以识别部署变动，加载时仍需核验文件哈希。
+
+    参数：
+        directory：已注册的模型产物目录。
+    """
     return tuple(sorted((p.relative_to(directory).as_posix(), p.stat().st_size, p.stat().st_mtime_ns)
                         for p in directory.rglob('*') if p.is_file()))
 
 def checked_model(directory: Path, device: str, *, data_mode: str = HUMAN_REVIEWED) -> EncoderPredictor:
-    """单槽缓存包含模式和目录；先释放旧权重再加载，不累积多模型显存。"""
+    """按模式、目录、设备和文件签名复用单槽模型，切换时先释放旧权重。
+
+    参数：
+        directory：已注册的本地模型产物目录。
+        device：模型加载和推理设备。
+        data_mode：明确授权的产物数据模式。
+
+    返回完成权重和元数据校验的编码器。
+    """
     global _model_cache
     signature = (str(directory), device, data_mode, artifact_signature(directory))
     with _model_cache_lock:
@@ -43,11 +55,18 @@ def checked_model(directory: Path, device: str, *, data_mode: str = HUMAN_REVIEW
         return _model_cache[1]
 
 def now() -> str:
+    """返回当前 UTC 时间的 ISO 格式字符串，供任务和报告审计使用。"""
     return datetime.now(timezone.utc).isoformat()
 
 def config() -> dict[str, Any]:
     """只读取服务端设置；受控运行目录默认 ignored，绝不自动发现模型。"""
     def path(name, default=None):
+        """读取环境变量路径并将相对路径定位到后端根目录。
+
+        参数：
+            name：待读取的环境变量名称。
+            default：环境变量为空时使用的路径，空值表示未配置。
+        """
         value = os.getenv(name, '').strip() or default
         if not value:
             return None
@@ -59,7 +78,14 @@ def config() -> dict[str, Any]:
             'device': os.getenv('TOPIC_CLASSIFIER_DEVICE', 'cpu').strip()}
 
 def _shared_read_fd(path: str, flags: int) -> int:
-    """Windows默认读取句柄不允许替换；共享删除使读者保持旧快照、写者原子发布新状态。"""
+    """打开读取描述符；Windows 允许共享删除以保持旧快照并支持原子发布。
+
+    参数：
+        path：open 传入的待读取文件路径。
+        flags：非 Windows 平台交给 os.open 的打开标志。
+
+    返回文件描述符；句柄转换失败时关闭原生句柄后继续抛出异常。
+    """
     if os.name != 'nt':
         return os.open(path, flags)
     import ctypes
@@ -82,9 +108,19 @@ def _shared_read_fd(path: str, flags: int) -> int:
         raise
 
 def _json_reader(path: Path):
+    """以 UTF-8 和兼容共享删除的打开器返回可关闭的文本读取流。
+
+    参数：
+        path：要读取的受控 JSON 文件路径。
+    """
     return open(path, encoding='utf-8', opener=_shared_read_fd)
 
 def load(path: Path) -> Any:
+    """读取受控 JSON 文件并在解析后关闭流。
+
+    参数：
+        path：待解析文件的本地路径。
+    """
     with _json_reader(path) as stream:
         return json.load(stream)
 
@@ -92,7 +128,13 @@ class UnknownModel(LookupError):
     """注册标识不存在；绝不回退到默认模型。"""
 
 def registered_models(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """唯一受控配置入口；相对路径统一相对backend，浏览器无路径入口。"""
+    """读取并校验唯一受控模型注册表，将相对路径定位到后端目录。
+
+    参数：
+        cfg：包含 registry 路径的服务端配置，不接受浏览器任意路径。
+
+    返回规范化路径后的注册项；结构、标识或模式非法时抛出 ValueError。
+    """
     entries = load(cfg['registry'])
     if not isinstance(entries, list):
         raise ValueError('invalid model registry')
@@ -116,13 +158,25 @@ def registered_models(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     return entries
 
 def resolve_model(entries: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
+    """按精确注册标识查找模型，不存在时抛出 UnknownModel。
+
+    参数：
+        entries：已经规范化的服务端模型注册项。
+        model_key：员工选择的模型注册标识。
+    """
     entry = next((value for value in entries if value['model_key'] == model_key), None)
     if entry is None:
         raise UnknownModel('unknown_model_key')
     return entry
 
 def candidate(entry: dict[str, Any]) -> dict[str, Any]:
-    """候选只校验metadata，不加载权重；validated不是目录存在或metadata有效的同义词。"""
+    """仅验证候选元数据并生成安全公开摘要，不加载权重或标记执行就绪。
+
+    参数：
+        entry：含模型标识、目录及数据模式的受控注册项。
+
+    返回候选版本、训练摘要及脱敏后的阻断原因。
+    """
     public = {k: entry[k] for k in ('model_key', 'display_name', 'data_mode')}
     public.update(model_version=None, evaluation_source=None, training_summary={}, blocked_reason=None, validated=False)
     try:
@@ -138,7 +192,12 @@ def candidate(entry: dict[str, Any]) -> dict[str, Any]:
     return public
 
 def checked_dataset(dataset: dict[str, Any], *, data_mode: str = HUMAN_REVIEWED) -> None:
-    """只复用同模式、全部JSON内容指纹相同的审核结果；单槽不缓存可变数据对象。"""
+    """按模式及完整 JSON 指纹复用单槽审核结果，不缓存可变数据对象。
+
+    参数：
+        dataset：需要审核的完整冻结数据集。
+        data_mode：调用方授权的数据模式。
+    """
     global _validated_dataset_identity
     require_data_mode(dataset, data_mode)
     identity = (data_mode, fingerprint(dataset))
@@ -164,13 +223,19 @@ class AcceptedModel:
     signature: tuple
 
     def check(self) -> None:
+        """核对接单时的模型清单及模型、数据文件指纹，变动时抛出 ValueError。"""
         if artifact_signature(self.artifact) != self.signature or file_hash(self.artifact / 'metadata.json') != self.artifact_identity:
             raise ValueError('artifact_changed_after_acceptance')
         if file_hash(self.dataset) != self.dataset_identity:
             raise ValueError('dataset_changed_after_acceptance')
 
 def save_job(job: dict[str, Any], runtime: Path | None = None) -> None:
-    """原子替换受控任务文件；不得保存原异常、原话、路径或凭据。"""
+    """原子替换受控任务文件，不应保存原异常、原话、路径或凭据。
+
+    参数：
+        job：准备持久化的安全任务状态，id 用作文件名。
+        runtime：接单时固定的运行目录，省略时读取服务端配置。
+    """
     directory = (runtime if runtime is not None else config()['runtime']) / 'jobs'
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / (job['id'] + '.json')
@@ -191,10 +256,20 @@ def save_job(job: dict[str, Any], runtime: Path | None = None) -> None:
         temp.replace(target)
 
 def safe_error(code: str = 'operation_failed') -> dict[str, str]:
+    """生成不含原始异常或凭据的固定安全错误响应。
+
+    参数：
+        code：供调用方识别失败类别的固定错误码。
+    """
     return {'code': code, 'message': '操作未完成；请由管理员检查本地依赖和配置（不返回原始异常或凭据）。'}
 
 def validation_error(exc: Exception, domain: str) -> dict[str, str]:
-    """仅匹配源码定义的固定错误片段；未知异常永不透传文本。"""
+    """仅按源码固定错误片段转换安全诊断，未知异常不透传原文本。
+
+    参数：
+        exc：模型或数据验证过程中捕获的异常。
+        domain：失败所属领域，用于缺失或未知错误的分类。
+    """
     if isinstance(exc, FileNotFoundError):
         return {'code': domain + '_missing', 'message': '配置的本地模型或数据文件缺失'}
     if isinstance(exc, ImportError):
@@ -255,10 +330,19 @@ def jobs() -> list[dict[str, Any]]:
             release(control)
 
 def release(control: MiningRuntimeControl) -> None:
+    """释放任务进程锁并保留锁文件，避免删除后产生不同文件身份。
+
+    参数：
+        control：当前持有锁的运行控制对象。
+    """
     control.release(keep_file=True)
 
 def version_source(model_version: str) -> dict[str, Any]:
-    """只为可核验metadata版本补来源，未知历史预测不包装成人审。"""
+    """仅为能核验元数据的模型版本补来源，未知历史预测保留空值。
+
+    参数：
+        model_version：待查来源声明的历史模型内容版本。
+    """
     unknown = {'data_mode': None, 'evaluation_source': None}
     try:
         matches = [candidate(entry) for entry in registered_models(config())]
@@ -270,18 +354,40 @@ def version_source(model_version: str) -> dict[str, Any]:
     return unknown
 
 def availability(model_key: str | None = None) -> dict[str, Any]:
-    """无选择仅列候选；员工显式选择后真实加载，活动任务期间不装载其他权重。"""
+    """加互斥锁查询可用性，显式选择时加载模型，活动任务期间不切换权重。
+
+    参数：
+        model_key：选中的服务端模型标识；为空时只列候选。
+    """
     with _mutex:
         cfg = config()
         return _availability(model_key, cfg, registered_models(cfg))
 
 def _availability(model_key: str | None, cfg: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总分类体系、数据库、模型、数据及冻结绑定的真实就绪状态。
+
+    参数：
+        model_key：待检查的注册模型标识，空值表示尚未选择。
+        cfg：本次检查固定使用的服务端配置。
+        entries：已验证并规范化路径的模型注册项。
+
+    返回安全诊断、候选模型及允许分类或评估的状态。
+    """
     entry = resolve_model(entries, model_key) if model_key is not None else None
     models = [candidate(value) for value in entries]
     selected_candidate = next((value for value in models if value['model_key'] == model_key), None)
     checks = []; predictor = None; dataset = None; versions = []
     active = next((j for j in jobs() if j['state'] in ('queued', 'running')), None)
     def check(name, ready, code, message, **extra):
+        """追加一条固定结构的就绪检查结果。
+
+        参数：
+            name：检查项目名称。
+            ready：该检查是否通过。
+            code：面向调用方的固定诊断代码。
+            message：不含敏感原始异常的说明。
+            extra：数据库缺表等可公开的附加结构化字段。
+        """
         checks.append({'name': name, 'ready': ready, 'code': code, 'message': message, **extra})
     try:
         taxonomy = load_taxonomy(); check('taxonomy', True, 'ready', '主题定义有效')
@@ -345,7 +451,15 @@ def _availability(model_key: str | None, cfg: dict[str, Any], entries: list[dict
             'active_job': active}
 
 def start(kind: str, parameters: dict[str, Any], *, model_key: str) -> dict[str, Any]:
-    """接受时固定配置及内容身份；有限线程只消费该快照，配置切换不改变任务。"""
+    """接单时固定配置与内容身份，持有进程锁后启动仅消费该快照的线程。
+
+    参数：
+        kind：任务类型，仅允许 batch 或 evaluation。
+        parameters：有限任务的筛选、分页及批大小参数，将复制到任务状态。
+        model_key：员工明确选择的受控模型标识。
+
+    返回已入队任务快照；已有任务或前置条件不满足时拒绝启动。
+    """
     global _active_job
     if kind not in ('batch', 'evaluation'):
         raise ValueError('invalid_kind')
@@ -390,13 +504,32 @@ def start(kind: str, parameters: dict[str, Any], *, model_key: str) -> dict[str,
             release(control); raise
 
 class PrerequisitesBlocked(Exception):
+    """表示执行前置检查未通过，并携带可公开检查结果。"""
     def __init__(self, checks):
+        """保存阻断启动的检查明细。
+
+        参数：
+            checks：包含检查名称、就绪状态和安全诊断的结果列表。
+        """
         self.checks = checks
 
 def execute(job: dict[str, Any], control: MiningRuntimeControl, accepted: AcceptedModel) -> None:
-    """全程固定模型快照；每次推理前及报告落盘前阻断模型/数据内容变化。"""
+    """消费固定模型快照执行分类或冻结评估，推理和落盘前均检查内容变动。
+
+    参数：
+        job：会更新运行状态、进度、结果及安全错误的任务字典。
+        control：任务持有的跨进程运行锁，结束时始终释放。
+        accepted：接单时固定的路径、模式、版本及内容身份快照。
+
+    执行结果持久化到任务文件；评估另存带证据指纹的独立报告。
+    """
     stage = 'runtime'
     def set_stage(value):
+        """更新当前阶段，供失败诊断标识错误发生位置。
+
+        参数：
+            value：下一处理阶段的固定名称。
+        """
         nonlocal stage
         stage = value
     try:
@@ -410,10 +543,21 @@ def execute(job: dict[str, Any], control: MiningRuntimeControl, accepted: Accept
         if job['kind'] == 'batch':
             job['result'] = {'processed': 0, 'persisted': 0, 'stale_source': 0, 'next_cursor': params.get('after')}
             def outcome(row, cursor):
+                """累计分类落库结果并保存可续读游标。
+
+                参数：
+                    row：单条预测及其持久化结果。
+                    cursor：该来源创建时间及来源标识的续读位置。
+                """
                 result = job['result']; result['processed'] += 1
                 result[row['persistence_outcome']] += 1; result['next_cursor'] = cursor
                 save_job(job, accepted.runtime)
             def stamp(value):
+                """解析可空 ISO 时间筛选参数。
+
+                参数：
+                    value：任务参数中的时间字符串，空值返回 None。
+                """
                 return datetime.fromisoformat(value) if value else None
             after = params.get('after')
             batch.run_batch(artifact_dir=accepted.artifact, device=accepted.device, data_mode=accepted.data_mode,
@@ -458,6 +602,11 @@ def execute(job: dict[str, Any], control: MiningRuntimeControl, accepted: Accept
         release(control)
 
 def conclusions(report: dict[str, Any]) -> dict[str, str]:
+    """由已核验指标生成描述性结论，不宣称生产容量或未经确认的验收阈值。
+
+    参数：
+        report：包含逐类指标、覆盖及实测性能的公开报告。
+    """
     m = report['metrics']; coverage = report['coverage']; seconds = report.get('elapsed_seconds')
     per_topic = []
     for label, value in m['per_class'].items():
@@ -483,7 +632,13 @@ def report_index() -> dict[str, Path]:
     return result
 
 def report_detail(report_id: str) -> dict[str, Any]:
-    """独立核验历史冻结审核数据和数值；仅重建白名单schema，绝不透传任意报告文本。"""
+    """核验历史冻结证据并重算指标，仅返回白名单结构，不透传任意报告文本。
+
+    参数：
+        report_id：报告索引中的不透明 UUID 标识。
+
+    返回安全报告和描述性结论；证据、谱系、数值不一致时拒绝读取。
+    """
     UUID(report_id)
     path = report_index().get(report_id)
     if path is None:
@@ -567,11 +722,18 @@ def report_detail(report_id: str) -> dict[str, Any]:
     if predictions != clean_predictions:
         raise ValueError('unexpected_report_prediction_fields')
     class RecordedPredictor:
+        """按原记录顺序重放预测，以现有评估逻辑重算并核验历史报告。"""
         model_version = report['model_version']
         taxonomy_version = report['taxonomy_version']
         def __init__(self):
+            """将历史预测重放游标初始化为首条记录。"""
             self.offset = 0
         def predict_batch(self, texts):
+            """按请求批量长度取出历史预测并推进游标，不重新运行模型。
+
+            参数：
+                texts：本批输入序列，仅使用长度对应已校验的历史记录。
+            """
             values = predictions[self.offset:self.offset + len(texts)]
             self.offset += len(texts)
             return [{k: v for k, v in value.items() if k != 'id'} for value in values]
@@ -605,7 +767,13 @@ def report_detail(report_id: str) -> dict[str, Any]:
             'report': public, 'conclusions': conclusions(public)}
 
 def reports(model_version: str | None = None) -> list[dict[str, Any]]:
-    """列出真实文件历史；不可核验报告保留安全版本标识并明确不可用。"""
+    """列出真实历史文件，不可核验报告仅保留安全版本标识并明确不可用。
+
+    参数：
+        model_version：可选的精确模型版本过滤条件。
+
+    返回按创建时间倒序排列的安全报告摘要。
+    """
     items = []
     for identifier, path in report_index().items():
         try:

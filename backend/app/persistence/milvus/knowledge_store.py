@@ -35,6 +35,10 @@ def _hit_field(hit: Any, name: str) -> Any:
 
     不同版本的 pymilvus 把 `chunk_id` 放在命中项本身还是放在 `entity` 里并不一致，这里两种
     都试；取不到返回 None，由调用方决定是跳过还是报错。
+
+    参数：
+        hit：pymilvus 返回的单条命中，支持字典或带 entity 属性的对象。
+        name：需要读取的字段名。
     """
     if isinstance(hit, dict) and name in hit:
         return hit[name]
@@ -98,6 +102,14 @@ class KnowledgeVectorStore:
         collection: str | None = None,
         dimension: int | None = None,
     ) -> None:
+        """按显式配置或 RAG 配置创建客户端；缺少 pymilvus 时抛出 RuntimeError。
+
+        参数：
+            uri：Milvus 服务地址；空值使用全局配置。
+            token：连接令牌；空值使用配置中的令牌或空字符串。
+            collection：知识集合名称；空值使用全局配置。
+            dimension：向量维度；空值使用嵌入模型配置。
+        """
         try:
             from pymilvus import MilvusClient
         except ImportError as exc:
@@ -204,7 +216,11 @@ class KnowledgeVectorStore:
         return dimension
 
     def require_bm25_schema(self, *, check_dimension: bool = True) -> None:
-        """在线只读检查 schema；旧集合给出明确迁移提示，不会自动改动集合。"""
+        """只读校验 BM25 字段及可选维度，不自动迁移；不兼容时抛出 RuntimeError。
+
+        参数：
+            check_dimension：是否要求已有 dense 维度等于当前实例配置。
+        """
         actual = self.existing_dimension()
         description = self._client.describe_collection(collection_name=self._collection)
         fields = {item["name"] for item in description.get("fields", [])}
@@ -220,7 +236,11 @@ class KnowledgeVectorStore:
             )
 
     def read_embeddings(self, chunk_ids: list[str]) -> dict[str, list[float]]:
-        """按 MySQL 主键只读取旧集合 dense 向量；供迁移时避免重新调用 embedding 服务。"""
+        """按主键读取已有 dense 向量，供迁移复用；空列表返回空字典。
+
+        参数：
+            chunk_ids：对应 MySQL 知识块主键的 Milvus 主键列表。
+        """
         if not chunk_ids:
             return {}
         rows = self._client.query(
@@ -235,6 +255,9 @@ class KnowledgeVectorStore:
 
         使用 upsert 语义：同一个 chunk_id 重复写入只覆盖旧数据，因此重跑补齐不会产生重复。
         每批写入后 flush，保证后续操作立刻能看到这批数据。
+
+        参数：
+            vectors：包含主键、dense 向量、BM25 文本与标量元数据的待写记录。
         """
         if not vectors:
             return []
@@ -249,7 +272,13 @@ class KnowledgeVectorStore:
         return written
 
     def search(self, embedding: list[float], *, limit: int, filter: str = "") -> list[KnowledgeMatch]:
-        """纯 dense 入口；filter 在 Milvus 召回前生效。"""
+        """执行 COSINE dense 检索，返回候选主键、原始分数和顺序。
+
+        参数：
+            embedding：查询向量；空向量不发起搜索。
+            limit：最大候选数；非正数返回空列表。
+            filter：召回前执行的 Milvus 标量过滤表达式，空值不额外过滤。
+        """
         if not embedding or limit <= 0:
             return []
         results = self._client.search(
@@ -265,7 +294,13 @@ class KnowledgeVectorStore:
         return self._matches(results)
 
     def search_bm25(self, query: str, *, limit: int, filter: str = "") -> list[KnowledgeMatch]:
-        """纯 Milvus 原生 BM25 入口，query 由集合的中文 analyzer 处理。"""
+        """由集合中文分析器处理文本并执行原生 BM25 检索。
+
+        参数：
+            query：查询原文；纯空白不发起搜索。
+            limit：最大候选数；非正数返回空列表。
+            filter：召回前执行的 Milvus 标量过滤表达式。
+        """
         if not query.strip() or limit <= 0:
             return []
         results = self._client.search(
@@ -278,7 +313,16 @@ class KnowledgeVectorStore:
     def hybrid_search(
         self, embedding: list[float], query: str, *, limit: int = 50, filter: str = "",
     ) -> list[KnowledgeMatch]:
-        """dense 与 BM25 各最多取 50 条；RRF 融合结果也最多返回 50 条。"""
+        """dense 与 BM25 各取至多 50 条，使用 RRF 融合后返回至多 50 条候选。
+
+        参数：
+            embedding：dense 查询向量，空值返回空列表。
+            query：BM25 查询文本，纯空白返回空列表。
+            limit：两路候选数及融合结果数的上限，实际不超过 50；非正数不检索。
+            filter：同时作用于两路召回前的标量过滤表达式。
+
+        此处不判断知识是否有效，调用方仍须回 MySQL 校验向量状态并读取权威原文。
+        """
         if not embedding or not query.strip() or limit <= 0:
             return []
         from pymilvus import AnnSearchRequest, RRFRanker
@@ -304,7 +348,11 @@ class KnowledgeVectorStore:
 
     @staticmethod
     def _matches(results: Any) -> list[KnowledgeMatch]:
-        """统一提取三种搜索的主键和原始分数。"""
+        """提取首个查询的命中，跳过无主键记录；分数缺失按零处理。
+
+        参数：
+            results：Milvus 搜索返回的按查询分组的命中列表。
+        """
         matches: list[KnowledgeMatch] = []
         for rank, hit in enumerate(results[0] if results else []):
             # 主键在不同版本里可能落在 chunk_id、id 或 pk 上，逐个尝试后仍取不到就跳过这条命中，
@@ -328,6 +376,9 @@ class KnowledgeVectorStore:
         """按 chunk_id 删除向量，返回请求删除的条数。
 
         内容更新或块数量变少时用它清理旧向量，避免失效知识继续被检索到。
+
+        参数：
+            chunk_ids：待删除的知识块主键迭代器；空主键被忽略。
         """
         ids = [chunk_id for chunk_id in chunk_ids if chunk_id]
         if not ids:
@@ -337,7 +388,12 @@ class KnowledgeVectorStore:
         return len(ids)
 
     def inspect(self, *, limit: int = 20, offset: int = 0) -> dict[str, Any]:
-        """只读查看集合与少量标量字段，不读取高维向量或修改集合。"""
+        """只读查看集合统计及标量样本，不读取高维向量；集合缺失返回空信息。
+
+        参数：
+            limit：本页读取的样本条数，直接交给 Milvus。
+            offset：本页起始偏移，直接交给 Milvus。
+        """
         if not self._client.has_collection(self._collection):
             return {"exists": False, "dimension": None, "count": 0, "rows": []}
         stats = self._client.get_collection_stats(collection_name=self._collection)
@@ -357,7 +413,11 @@ class KnowledgeVectorStore:
         }
 
     def _to_row(self, vector: KnowledgeVector) -> dict[str, Any]:
-        """把知识向量转成 Milvus 行；空字符串用于占位，避免 VARCHAR 字段收到 None。"""
+        """把知识向量映射为集合行，用空字符串替代可空来源路径。
+
+        参数：
+            vector：待保存的知识块向量与检索元数据。
+        """
         return {
             CHUNK_ID_FIELD: vector.chunk_id,
             VECTOR_FIELD: vector.embedding,

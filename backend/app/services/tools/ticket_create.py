@@ -15,7 +15,11 @@ _TOOL_ERROR = "工单登记暂时无法完成，请稍后重试。"
 
 
 def _json_result(data: dict[str, Any]) -> str:
-    """只向模型返回公开业务字段，不传递 ORM 对象或内部异常。"""
+    """只向模型返回公开业务字段，不传递 ORM 对象或内部异常。
+
+    参数：
+        data：已筛选的工单登记结果字典。
+    """
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -31,6 +35,13 @@ def create_ticket(
 
     身份和本轮助手消息由已认证的图状态注入，不接受模型填写。
     登记只产生待处理工单，不代表退款、退货或换货申请已提交。
+
+    参数：
+        issue_type：工单类型，仅允许售后异常、投诉或人工请求对应的固定标识。
+        description：诉求描述，去除首尾空白后须非空且不超过四千字符。
+        user_id：已认证图状态注入的当前用户标识。
+        conversation_id：图状态注入的所属会话标识。
+        assistant_message_id：图状态注入的本轮助手消息标识，用于关联登记操作。
     """
     if issue_type not in _ISSUE_TYPES:
         return _json_result({"status": "invalid", "message": "不支持该工单类型。"})

@@ -7,7 +7,12 @@ from .taxonomy import LABEL_IDS, validate_labels
 
 
 def validate_frozen_evaluation(metadata: dict, dataset: dict) -> None:
-    """只接受训练产物绑定的原冻结数据；换seed/heldout后不能宣称独立测试。"""
+    """核对训练产物绑定的冻结数据，拒绝更换种子或留出集后宣称独立测试。
+
+    参数：
+        metadata：编码器产物元数据，包含数据模式和训练时的数据指纹。
+        dataset：待评估数据集，必须与原始数据及全部切分指纹一致。
+    """
     data_mode = metadata.get('data_mode', HUMAN_REVIEWED)
     require_data_mode(metadata, data_mode)
     require_data_mode(dataset, data_mode)
@@ -19,6 +24,14 @@ def validate_frozen_evaluation(metadata: dict, dataset: dict) -> None:
 
 
 def metrics(truth: list[list[str]], predictions: list[list[str]]) -> dict:
+    """计算逐类计数和精确率、召回率、F1，以及有支持类别的宏平均和微平均。
+
+    参数：
+        truth：按样本顺序排列的真实标签列表。
+        predictions：与真实标签按位置对应的预测标签列表。
+
+    无支持的类别标记为不可评估，不计入宏平均。
+    """
     per_class = {}
     for label in LABEL_IDS:
         tp = sum(label in y and label in p for y,p in zip(truth,predictions))
@@ -32,6 +45,18 @@ def metrics(truth: list[list[str]], predictions: list[list[str]]) -> dict:
 
 
 def evaluate(predictor, rows: list[dict], *, split_hash: str, batch_size=32, data_mode: str = HUMAN_REVIEWED, before_inference: Callable[[], None] | None = None) -> dict:
+    """对冻结留出记录分批预测，汇总原始分类指标、状态混淆和待人工修订项。
+
+    参数：
+        predictor：提供版本信息及 predict_batch 的分类器。
+        rows：已脱敏且满足当前模式审核要求的冻结测试记录。
+        split_hash：本次测试切分的指纹，写入结果便于追溯。
+        batch_size：每次推理的样本数，必须为正数。
+        data_mode：人工审核评估或显式合成预标签实验模式。
+        before_inference：每批推理前执行的可选回调，可用于取消检查。
+
+    返回指标、覆盖、错误明细、耗时及资源信息，不把人工修订替换为模型预测。
+    """
     if data_mode not in (HUMAN_REVIEWED, SYNTHETIC_EXPERIMENT):
         raise ValueError('unknown topic data mode')
     if data_mode == SYNTHETIC_EXPERIMENT:
