@@ -2,7 +2,7 @@
 
 从 backend/.env 加载配置，已有进程环境变量优先。数据库须已存在；
 只创建缺少的表，保留已有数据，不修改已有表的列、约束或索引。
-在 backend 目录运行：python -m scripts.init_database。
+在 backend 目录运行：uv run --no-sync python -m scripts.init_database。
 """
 
 from __future__ import annotations

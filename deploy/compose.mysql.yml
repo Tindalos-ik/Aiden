@@ -1,7 +1,8 @@
+# 本地 MySQL 依赖；API 和前端在宿主机启动。
 services:
-  # 本地关系型数据库；本 Compose 不启动 API 或其他应用服务。
   mysql:
     image: mysql:8.4
+    pull_policy: never
     restart: unless-stopped
     # 账号和密码由 --env-file 提供，不在 YAML 中写入真实凭据。
     environment:

@@ -5,25 +5,18 @@ OpenAI 兼容协议访问 `{EMBEDDING_BASE_URL}/embeddings`（见
 `app/services/rag/embedding.py`），所以需要把权重包成一个小服务，让私有化部署也能用同一套
 客户端代码，不必改应用逻辑。
 
-启动：
+从仓库根目录使用 setup_embedding_server.ps1 -UseExisting -Model <本地路径或已缓存模型名>
+启动。独立推理环境由 scripts/embedding 下的 uv 项目管理。
 
-    D:\\bge-m3-env\\Scripts\\python.exe backend\\scripts\\embedding_server.py --model BAAI/bge-m3
-    D:\\bge-m3-env\\Scripts\\python.exe backend\\scripts\\embedding_server.py --model BAAI/bge-small-zh-v1.5
-
-首次启动会自动下载权重到 HF 缓存目录（由 HF_HOME 决定），之后从本地读取。启动后本服务
-只监听 127.0.0.1，不对外暴露；模型权重和推理全部在本机完成，符合私有化要求。
-
-本项目按 CPU 推理部署，不需要显卡或 CUDA，`--device` 会自动落到 CPU。CPU 下不要传
-`--fp16`：该参数只在 GPU 上有效。只有知识库规模大幅增长或需要频繁重建时，才需要改用 GPU。
-
-依赖与后端运行时隔离：torch 等推理依赖装在独立的环境里（见
-backend/scripts/setup_embedding_server.ps1），后端 requirements.txt 不受影响。
+模型从本地目录或 HF_HOME 指定缓存加载，缺少文件时直接报错。服务默认监听
+127.0.0.1；默认使用 CPU，只有显式选择 GPU 后才能启用 --fp16。
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from typing import Any
 
@@ -209,7 +202,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default="BAAI/bge-m3", help="模型名或本地权重路径")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
     parser.add_argument("--port", type=int, default=8001, help="监听端口，默认 8001")
-    parser.add_argument("--device", default=None, help="推理设备，如 cpu 或 cuda:0；默认自动（本项目为 CPU）")
+    parser.add_argument("--device", default="cpu", help="推理设备，如 cpu 或 cuda:0；默认 CPU")
     parser.add_argument("--fp16", action="store_true", help="fp16 推理，仅 GPU 有效；CPU 部署不要使用")
     parser.add_argument("--max-length", type=int, default=None, help="单条文本最大 token 数")
     parser.add_argument("--batch-size", type=int, default=8, help="单次编码的批大小")
@@ -223,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
         argv：模型与服务启动参数；为 None 时使用当前进程参数。
     """
     args = parse_args(argv)
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )

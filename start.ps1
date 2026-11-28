@@ -2,8 +2,8 @@
 .SYNOPSIS
 准备本地 MySQL 表和演示账号，并启动 FastAPI 与 Vite。
 .DESCRIPTION
-检查配置与依赖，启动 MySQL，按最终 ORM 模型创建缺少的表；
-保留已有业务数据，结束时关闭本脚本启动的应用进程。
+检查预先准备的 uv 环境、前端依赖和本地 MySQL 镜像，按最终 ORM 模型创建缺少的表；
+不安装依赖、不拉取镜像，保留已有业务数据，结束时关闭本脚本启动的应用进程。
 .PARAMETER EnableConversationMining
 启用独立的对话挖掘定时进程；默认不启动该进程，避免启动网站时调用抽取模型。
 #>
@@ -27,7 +27,10 @@ $frontend = Join-Path $root 'frontend'
 $mysqlEnv = Join-Path $root 'deploy\.env.mysql'
 $backendEnv = Join-Path $backend '.env'
 $composeFile = Join-Path $root 'deploy\compose.mysql.yml'
-$python = Join-Path $backend '.venv\Scripts\python.exe'
+$venv = if ($env:UV_PROJECT_ENVIRONMENT) { $env:UV_PROJECT_ENVIRONMENT } else { '.venv' }
+if (-not [System.IO.Path]::IsPathRooted($venv)) { $venv = Join-Path $backend $venv }
+$python = Join-Path $venv 'Scripts\python.exe'
+$uvRun = @('run', '--offline', '--no-python-downloads', '--no-sync', 'python')
 $logDir = Join-Path $backend '.tmp'
 
 function Read-DotEnvValue {
@@ -64,10 +67,10 @@ if (-not (Test-Path -LiteralPath $backendEnv -PathType Leaf)) {
 }
 
 $dockerCommand = Get-Command docker.exe -ErrorAction SilentlyContinue
-$npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+$uvCommand = Get-Command uv.exe -ErrorAction SilentlyContinue
 $nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
 if (-not $dockerCommand) { throw 'Docker CLI is unavailable. Install and start Docker Desktop.' }
-if (-not $npmCommand) { throw 'npm.cmd is unavailable. Install Node.js and npm.' }
+if (-not $uvCommand) { throw 'uv.exe is unavailable. Prepare uv locally before starting Aiden.' }
 if (-not $nodeCommand) { throw 'node.exe is unavailable. Install Node.js.' }
 
 $mysqlPassword = Read-DotEnvValue $mysqlEnv 'MYSQL_PASSWORD'
@@ -89,40 +92,24 @@ if (-not $modelKey -or -not $modelName) {
 $env:DATABASE_URL = $backendUrl
 
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    $basePython = Get-Command python.exe -ErrorAction SilentlyContinue
-    if (-not $basePython) { throw 'Python is unavailable. Install Python 3.10 or newer.' }
-    & $basePython.Source -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
-    if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or newer is required.' }
-    Write-Host 'Creating backend virtual environment...'
-    & $basePython.Source -m venv (Join-Path $backend '.venv')
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to create backend virtual environment.' }
+    throw 'Backend environment is missing. See the offline uv setup in README.md.'
 }
 
+# 先确认现有解释器满足项目要求，避免 uv 重建环境。
 & $python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
-if ($LASTEXITCODE -ne 0) { throw 'backend/.venv must use Python 3.10 or newer.' }
+if ($LASTEXITCODE -ne 0) { throw 'The existing uv environment must use Python 3.10 or newer.' }
 
-& $python -c 'import fastapi, uvicorn, sqlalchemy, langgraph, langchain, langchain_openai, langfuse.langchain, pymysql' *> $null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'Installing backend dependencies...'
-    & $python -m pip install -r (Join-Path $backend 'requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'Backend dependency installation failed.' }
-}
+& $uvCommand.Source --directory $backend @uvRun -c 'import app.main, langfuse.langchain, pymysql, uvicorn'
+if ($LASTEXITCODE -ne 0) { throw 'Backend dependency check failed. See the offline uv setup in README.md.' }
 
 if (-not (Test-Path -LiteralPath (Join-Path $frontend 'node_modules\vite\bin\vite.js') -PathType Leaf)) {
-    Write-Host 'Installing frontend dependencies...'
-    Push-Location $frontend
-    try {
-        & $npmCommand.Source ci
-        if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency installation failed.' }
-    } finally {
-        Pop-Location
-    }
+    throw 'Frontend dependencies are missing. Prepare frontend/node_modules from the local npm cache.'
 }
 
 $composeArgs = @('compose', '--env-file', $mysqlEnv, '-f', $composeFile)
 Write-Host 'Starting MySQL...'
-& $dockerCommand.Source @composeArgs up -d mysql
-if ($LASTEXITCODE -ne 0) { throw 'MySQL failed to start. Check Docker Desktop and deploy/.env.mysql.' }
+& $dockerCommand.Source @composeArgs up -d --pull never mysql
+if ($LASTEXITCODE -ne 0) { throw 'MySQL failed to start. Check Docker Desktop, the local mysql:8.4 image and deploy/.env.mysql.' }
 
 $containerId = (& $dockerCommand.Source @composeArgs ps -q mysql | Select-Object -First 1)
 if (-not $containerId) { throw 'MySQL container was not found after startup.' }
@@ -136,18 +123,13 @@ for ($attempt = 0; $attempt -lt 60; $attempt++) {
 }
 if (-not $mysqlReady) { throw 'MySQL did not become healthy within two minutes.' }
 
-Push-Location $backend
-try {
-    Write-Host 'Initializing database tables...'
-    & $python -m scripts.init_database
-    if ($LASTEXITCODE -ne 0) { throw 'Database initialization failed.' }
+Write-Host 'Initializing database tables...'
+& $uvCommand.Source --directory $backend @uvRun -m scripts.init_database
+if ($LASTEXITCODE -ne 0) { throw 'Database initialization failed.' }
 
-    Write-Host 'Ensuring local demo users exist...'
-    & $python -m scripts.init_demo_users
-    if ($LASTEXITCODE -ne 0) { throw 'Demo user initialization failed.' }
-} finally {
-    Pop-Location
-}
+Write-Host 'Ensuring local demo users exist...'
+& $uvCommand.Source --directory $backend @uvRun -m scripts.init_demo_users
+if ($LASTEXITCODE -ne 0) { throw 'Demo user initialization failed.' }
 
 if (Get-NetTCPConnection -LocalPort $apiPort -State Listen -ErrorAction SilentlyContinue) {
     throw "Port $apiPort is already in use. Stop the existing service before running start.ps1."
@@ -192,8 +174,10 @@ try {
     Write-Host 'Starting FastAPI...'
     # 控制台长任务与向量子进程由 API 持有；自动 reload 会中断任务并关闭模型。
     # 使用稳定进程，修改后端代码后请等待任务完成，再手动重启。
-    $apiProcess = Start-Process -FilePath $python `
-        -ArgumentList @('-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', "$apiPort") `
+    $env:HF_HUB_OFFLINE = '1'
+    $env:TRANSFORMERS_OFFLINE = '1'
+    $apiProcess = Start-Process -FilePath $uvCommand.Source `
+        -ArgumentList ($uvRun + @('-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', "$apiPort")) `
         -WorkingDirectory $backend -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $apiStdout -RedirectStandardError $apiStderr
 
@@ -216,8 +200,8 @@ try {
         $miningStdout = Join-Path $logDir 'mining.stdout.log'
         $miningStderr = Join-Path $logDir 'mining.stderr.log'
         Write-Host 'Starting conversation mining schedule...'
-        $miningProcess = Start-Process -FilePath $python `
-            -ArgumentList @('-u', '-m', 'scripts.mine_conversation_knowledge', 'schedule') `
+        $miningProcess = Start-Process -FilePath $uvCommand.Source `
+            -ArgumentList ($uvRun + @('-u', '-m', 'scripts.mine_conversation_knowledge', 'schedule')) `
             -WorkingDirectory $backend -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $miningStdout -RedirectStandardError $miningStderr
         Start-Sleep -Seconds 2

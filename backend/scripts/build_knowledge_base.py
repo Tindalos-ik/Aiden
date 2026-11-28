@@ -2,13 +2,13 @@
 
 用法（在 backend 目录下执行）：
 
-    python -m scripts.build_knowledge_base import-markdown
-    python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern "**/*.md"
-    python -m scripts.build_knowledge_base import-faq
-    python -m scripts.build_knowledge_base vectorize
-    python -m scripts.build_knowledge_base scan-pending
-    python -m scripts.build_knowledge_base stats
-    python -m scripts.build_knowledge_base cleanup-vectors
+    uv run --no-sync python -m scripts.build_knowledge_base import-markdown
+    uv run --no-sync python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern "**/*.md"
+    uv run --no-sync python -m scripts.build_knowledge_base import-faq
+    uv run --no-sync python -m scripts.build_knowledge_base vectorize
+    uv run --no-sync python -m scripts.build_knowledge_base scan-pending
+    uv run --no-sync python -m scripts.build_knowledge_base stats
+    uv run --no-sync python -m scripts.build_knowledge_base cleanup-vectors
 
 命令之间可以任意重复执行：写入以 knowledge_chunks 主键与 chunk_key 幂等，Milvus 侧使用
 upsert，因此重跑不会产生重复向量。数据库连接、向量服务地址与 Milvus 地址都来自
@@ -186,7 +186,7 @@ def _run_chunks(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """构造并返回导入、向量化、待处理查询、清理和统计子命令的参数解析器。"""
     parser = argparse.ArgumentParser(
-        prog="python -m scripts.build_knowledge_base",
+        prog="uv run --no-sync python -m scripts.build_knowledge_base",
         description="离线建库：Markdown 知识与现有 FAQ -> MySQL -> BGE-M3 -> Milvus。",
     )
     # 外部依赖（向量服务、Milvus）未就绪时默认只给一行可读错误；需要细节时再用该开关。

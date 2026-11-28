@@ -1,6 +1,6 @@
 """人工显式创建一个员工登录账号；应用启动时不会调用本脚本。
 
-在 backend 目录运行 ``python -m scripts.init_staff_user``。账号信息只从运行环境
+在 backend 目录运行 ``uv run --no-sync python -m scripts.init_staff_user``。账号信息只从运行环境
 读取，脚本不显示密码，不覆盖或重置已有用户。
 """
 

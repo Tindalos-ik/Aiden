@@ -3,19 +3,19 @@
 用法（在 backend 目录下执行）：
 
     # 手动运行一次（默认），处理完本次批次就退出
-    python -m scripts.mine_conversation_knowledge
+    uv run --no-sync python -m scripts.mine_conversation_knowledge
 
     # 只做抽取与暂存，不写 knowledge_chunks、不补向量
-    python -m scripts.mine_conversation_knowledge --staging-only
+    uv run --no-sync python -m scripts.mine_conversation_knowledge --staging-only
 
     # 以固定周期常驻运行（周期也可用 MINING_INTERVAL_SECONDS 配置）
-    python -m scripts.mine_conversation_knowledge --interval 3600
+    uv run --no-sync python -m scripts.mine_conversation_knowledge --interval 3600
 
     # 查看当前进度：批次状态、候选状态、留待处理的候选
-    python -m scripts.mine_conversation_knowledge stats
+    uv run --no-sync python -m scripts.mine_conversation_knowledge stats
 
     # 从上次中断处继续：默认把遗留的 extracting 批次放回 pending 后重跑一次
-    python -m scripts.mine_conversation_knowledge
+    uv run --no-sync python -m scripts.mine_conversation_knowledge
 
 **这是离线任务，不绑定 FastAPI。** 它不在应用导入阶段启动任何线程或循环，也不由 HTTP 请求触发；
 定时执行由本入口自己的“跑一轮、按周期等待、再跑一轮”循环完成，因此 API 进程的重启与在线流量都
@@ -241,7 +241,7 @@ def _run_list_rejected(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """构造并返回单次、定时、统计与候选查询命令的参数解析器。"""
     parser = argparse.ArgumentParser(
-        prog="python -m scripts.mine_conversation_knowledge",
+        prog="uv run --no-sync python -m scripts.mine_conversation_knowledge",
         description="对话挖掘：历史客服对话 -> 分批 LLM 抽取 -> 暂存 -> 整体去重 -> knowledge_chunks -> Milvus。",
     )
     parser.add_argument(
