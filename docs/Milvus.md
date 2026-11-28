@@ -111,8 +111,8 @@ $env:MILVUS_MINIO_USER = $credential.UserName
 $env:MILVUS_MINIO_PASSWORD = $credential.GetNetworkCredential().Password
 # 不输出展开后的凭据。
 docker compose -p aiden-milvus -f ./compose.milvus.yml config --quiet
-# 创建容器与持久化卷，先核对端口和目录。
-docker compose -p aiden-milvus -f ./compose.milvus.yml up -d
+# 先准备所需本地镜像、核对端口和卷，再创建容器。
+docker compose -p aiden-milvus -f ./compose.milvus.yml up -d --pull never
 docker compose -p aiden-milvus -f ./compose.milvus.yml ps
 Invoke-WebRequest http://127.0.0.1:9092/healthz
 ```
@@ -121,7 +121,7 @@ Invoke-WebRequest http://127.0.0.1:9092/healthz
 
 ## 应用配置与连接
 
-在 `backend/` 按项目环境安装 `requirements.txt` 与 `requirements-rag.txt`。后者包含 `pymilvus>=2.5,<3.0`、分词和 reranker 依赖；安装涉及下载，版本组合需部署环境确认。
+在 `backend` 准备 [后端 uv 项目](../backend/pyproject.toml) 的 `rag` extra，其中包含 `pymilvus>=2.5,<3.0`、分词和 reranker 依赖。已有环境可直接复用；用缓存新建环境见 [根目录 README](../README.md#51-配置和依赖)。
 
 下面是 512 维小模型示例，全部凭据留空或由本地环境提供：
 
@@ -203,11 +203,11 @@ BM25 只索引答案；dense 使用分类、问法、答案的固定模板。BGE
 
 ```powershell
 # 导入写 MySQL，当前演示只选这个文件。
-python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
+uv run --no-sync python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
 # 可选：审阅后读取 active FAQ 并写知识块。
-python -m scripts.build_knowledge_base import-faq
+uv run --no-sync python -m scripts.build_knowledge_base import-faq
 # 扫描所有 pending，调用 embedding 并写两个存储的同步状态。
-python -m scripts.build_knowledge_base vectorize
+uv run --no-sync python -m scripts.build_knowledge_base vectorize
 ```
 
 向量化需要 MySQL、Milvus 和 embedding，不依赖生成模型/reranker。`need_manual_review` 不参与编码。Markdown 默认目录导入包含所有 `.md`，当前演示必须保留精确文件清单，避免冲突知识混入。
@@ -287,9 +287,9 @@ BM25 示例依然需要 MySQL 和支持 BM25 的 Milvus。受控 `RetrievalError
 `cleanup_superseded_vectors()` 从 MySQL 作废记录推导 ID，`delete_by_chunk_ids()` 请求删除并 flush，返回请求删除的 ID 数。命令有删除副作用：
 
 ```powershell
-python -m scripts.build_knowledge_base cleanup-vectors
+uv run --no-sync python -m scripts.build_knowledge_base cleanup-vectors
 # 或补齐后清理。
-python -m scripts.build_knowledge_base vectorize --cleanup
+uv run --no-sync python -m scripts.build_knowledge_base vectorize --cleanup
 ```
 
 若已清空 MySQL 知识表，清理器无法找到全部孤儿 ID。重建应明确目标集合和数据范围，避免对正在使用的库做盲目清空。
@@ -299,7 +299,7 @@ python -m scripts.build_knowledge_base vectorize --cleanup
 `indexing.migrate_legacy_collection()` 读取旧 dense 向量及 MySQL 正文，向新 BM25 集合 upsert，不调用 embedding/reranker，不改 MySQL 状态。运行前暂停知识写入，核对来源和目标名称：
 
 ```powershell
-python -m app.services.rag.indexing --source knowledge_legacy --target knowledge_bm25_new --page-size 64
+uv run --no-sync python -m app.services.rag.indexing --source knowledge_legacy --target knowledge_bm25_new --page-size 64
 ```
 
 源集合缺少 MySQL vectorized 块对应向量时明确报错，不填造向量。目标核验后才切 `MILVUS_KNOWLEDGE_COLLECTION` 并重启进程。
@@ -314,9 +314,9 @@ python -m app.services.rag.indexing --source knowledge_legacy --target knowledge
 
 ```powershell
 # backend 目录，仅查看 MySQL 状态和配置。
-python -m scripts.build_knowledge_base stats
-python -m scripts.build_knowledge_base scan-pending --limit 20
-python -m scripts.build_knowledge_base chunks --limit 5
+uv run --no-sync python -m scripts.build_knowledge_base stats
+uv run --no-sync python -m scripts.build_knowledge_base scan-pending --limit 20
+uv run --no-sync python -m scripts.build_knowledge_base chunks --limit 5
 ```
 
 `scan-pending` 有 pending 时返回 1；`stats` 展示 MySQL 状态及配置中的集合名和维度。Milvus 连接与实际集合信息通过下面的员工接口查询。

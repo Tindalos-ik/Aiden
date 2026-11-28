@@ -47,10 +47,10 @@ graph TD
 | 层 | 仓库采用的技术 | 版本与部署依据 |
 | --- | --- | --- |
 | 前端 | React 18、TypeScript 5.7、Vite 6、React Router 6、TanStack Query 5、Ant Design 5 | [package.json](frontend/package.json) 声明范围，lockfile 记录解析版本 |
-| API 与编排 | Python 3.10+、FastAPI、LangChain、LangGraph、OpenAI 兼容模型接口 | [基础依赖](backend/requirements.txt)；模型服务另行准备 |
-| 关系型数据 | MySQL、SQLAlchemy、PyMySQL | [数据库依赖](backend/requirements-db.txt)；[Compose](deploy/compose.mysql.yml) 使用 MySQL 8.4 |
-| 检索 | Milvus 2.5+、embedding、原生 BM25、RRF、BGE reranker | [RAG 依赖](backend/requirements-rag.txt)；Milvus、权重及模型服务单独部署 |
-| 旁路分类 | 独立分类训练与推理依赖 | [分类器依赖](backend/requirements-topic-classifier.txt)，不随基本网站安装完成 |
+| API 与编排 | Python 3.10+、FastAPI、LangChain、LangGraph、OpenAI 兼容模型接口 | [后端 uv 项目](backend/pyproject.toml)；模型服务另行准备 |
+| 关系型数据 | MySQL、SQLAlchemy、PyMySQL | 后端基础依赖；[Compose](deploy/compose.mysql.yml) 使用 MySQL 8.4 |
+| 检索 | Milvus 2.5+、embedding、原生 BM25、RRF、BGE reranker | `rag` extra；Milvus、权重及模型服务单独部署 |
+| 旁路分类 | 独立分类训练与推理依赖 | `topic-classifier` extra，不随基本网站安装完成 |
 | 观测 | Langfuse SDK 与员工只读接口 | 公钥、私钥、服务地址三项齐全时启用上报 |
 
 ## 4. 最小体验：前端 mock
@@ -80,7 +80,7 @@ mock 以 `localStorage` 保存演示数据、以 `sessionStorage` 保存标签�
 
 ### 5.1 配置和依赖
 
-准备 Python 3.10+、Node.js/npm、Docker Desktop，以及可访问的聊天模型服务。知识问答另需 Milvus、embedding 服务和 reranker 权重。仓库 Compose **仅部署 MySQL**。
+准备 uv、Python 3.10+、Node.js/npm、Docker Desktop 和本地 `mysql:8.4` 镜像，以及可访问的聊天模型服务。知识问答另需 Milvus、embedding 服务和 reranker 权重。仓库 Compose **仅部署 MySQL**。
 
 仅复制尚不存在的本地配置，不覆盖已有文件：
 
@@ -104,30 +104,41 @@ if (!(Test-Path frontend/.env.local)) { Copy-Item frontend/.env.example frontend
 
 源码及示例默认 BGE-M3、1024 维、8192 tokens；前端文档另有 bge-small、512 维、512 tokens 的独立演示基线。更换模型时使用匹配的新集合并重新向量化，建库与查询保持同一模型空间。
 
-在仓库根目录准备后端环境：
+**复用已准备的后端环境。** 在 `backend` 目录运行，先确认 `.venv` 中已有 Python 3.10+ 和所需依赖。`--no-sync` 跳过环境同步和锁检查；下列命令不会安装依赖：
 
 ```powershell
-if (!(Test-Path backend/.venv/Scripts/python.exe)) { python -m venv backend/.venv }
-.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
-.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements-rag.txt
+cd backend
+uv pip check --offline --python .venv/Scripts/python.exe
+uv run --offline --no-python-downloads --no-sync python -c 'from app.main import app; print(app.title)'
 ```
 
-基础 requirements 已引用数据库依赖；模型权重、embedding 服务和 Milvus 单独准备。
+**从缓存重建环境。** 在 `backend` 使用本机已有 Python 和预置的 uv 索引元数据、发行包。项目首次生成锁使用 `uv lock --offline --no-python-downloads`；仅当 uv 成功生成真实 `uv.lock` 后才同步。索引或包不全时保留已有环境，由维护者补齐可信离线缓存。可通过 `UV_CACHE_DIR` 指定预置缓存，使用 `UV_PROJECT_ENVIRONMENT` 选择新目录，避免覆盖现有 `.venv`。
+
+```powershell
+# 从仓库根目录，为新环境选择未使用的路径（选一条同步命令）
+cd backend
+$env:UV_PROJECT_ENVIRONMENT = '.tmp/uv-offline'
+uv sync --offline --no-python-downloads --locked --no-dev
+# 知识检索、分类和开发工具；省略不需要的 extra
+uv sync --offline --no-python-downloads --locked --extra rag --extra topic-classifier
+```
+
+开发默认组包含 pytest 和 Pyright。仅在 pytest 已安装时使用 `uv run --no-sync python -m pytest`；原有环境可运行 `uv run --no-sync python -m unittest discover -s tests`，它只发现 `unittest` 测试类。模型权重、[独立 embedding 环境](docs/RAG.md#embedding-服务) 和 Milvus 另行准备。`uv` 的离线选项只约束包与解释器；服务自身仍会连接已配置的数据库和模型端点。
 
 ### 5.2 启动前审阅写入
 
-`start.ps1` 会启动 MySQL、执行 `python -m scripts.init_database` 并初始化两个普通演示用户。表结构以 `models.py` 的 `Base.metadata` 为唯一来源；初始化读取 `backend/.env`，只在当前数据库中补建缺失模型表，不创建数据库、不清空数据，也不自动修改已有列。
+`start.ps1` 会启动 MySQL、执行 `uv run --no-sync python -m scripts.init_database` 并初始化两个普通演示用户。表结构以 `models.py` 的 `Base.metadata` 为唯一来源；初始化读取 `backend/.env`，只在当前数据库中补建缺失模型表，不创建数据库、不清空数据，也不自动修改已有列。
 
 | 操作 | 写入范围与准备事项 |
 | --- | --- |
-| `start.ps1` | 按需创建虚拟环境、安装基础依赖、启动容器、补建缺失模型表、在 `users` 新增缺失演示身份、启动 API/Vite |
-| `scripts.init_database` | 在 `backend` 目录执行 `python -m scripts.init_database`；仅创建当前数据库缺失的最终模型表，保留现有表与数据 |
+| `start.ps1` | 检查已有后端环境和前端依赖、启动本地 MySQL 镜像、补建缺失模型表、在 `users` 新增缺失演示身份、启动 API/Vite |
+| `scripts.init_database` | 在 `backend` 目录执行 `uv run --no-sync python -m scripts.init_database`；仅创建当前数据库缺失的最终模型表，保留现有表与数据 |
 | `scripts.init_demo_users` | 新增缺失的 maya/chen 普通用户，保留已有密码；订单另行准备 |
 | `scripts.init_staff_user` | 根据显式环境变量新增 `staff` 用户，已有邮箱会拒绝创建 |
 | `sql/test.sql` | 导入用户、商品、订单、物流、售后、政策、FAQ、会话、消息、工单及低置信度演示记录；连接时显式选择目标库，固定键冲突保留已有行 |
 | 知识导入/向量化 | 按已确认的文件清单写 MySQL 知识块和 Milvus 索引，回填向量状态；素材差异见知识目录 README |
 
-脚本初始化的普通用户是 `maya@aiden.demo` 和 `chen@aiden.demo`，公开初始密码见上表；SQL 演示订单属于 `sql.customer@aiden.test`，不是这两个用户。remote 员工需设置 `AIDEN_STAFF_EMAIL`、`AIDEN_STAFF_NAME`、至少 12 字符的 `AIDEN_STAFF_PASSWORD`，在 `backend/` 使用虚拟环境 Python 显式运行 `-m scripts.init_staff_user`。
+脚本初始化的普通用户是 `maya@aiden.demo` 和 `chen@aiden.demo`，公开初始密码见上表；SQL 演示订单属于 `sql.customer@aiden.test`，不是这两个用户。remote 员工需设置 `AIDEN_STAFF_EMAIL`、`AIDEN_STAFF_NAME`、至少 12 字符的 `AIDEN_STAFF_PASSWORD`，在 `backend/` 显式运行 `uv run --no-sync python -m scripts.init_staff_user`。
 
 ### 5.3 根目录启动
 
@@ -162,7 +173,7 @@ $env:FASTAPI_PORT = '8100'
 ```powershell
 # 后端窗口，从仓库根目录进入
 cd backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+uv run --no-sync python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 ```powershell
@@ -205,7 +216,7 @@ npm run dev
 
 | 阅读目的 | 文档 |
 | --- | --- |
-| 学习顺序、架构与后续计划 | [技术学习路线](docs/技术学习路线.md)、[Aiden 架构文档](docs/Aiden.md)、[待办](待办.md) |
+| 学习顺序、架构与后续计划 | [源码导读](docs/源码导读.md)、[技术学习路线](docs/技术学习路线.md)、[Aiden 架构文档](docs/Aiden.md)、[待办](待办.md) |
 | HTTP 与界面 | [FastAPI](docs/FastAPI.md)、[前端实现](docs/前端.md)、[前端运行说明](frontend/README.md) |
 | 模型契约与状态图 | [LangChain](docs/LangChain.md)、[LangGraph](docs/LangGraph.md)、[Agent 实现详解](docs/Agent实现详解.md) |
 | 识别与授权 | [语义识别与路由](docs/语义识别与意图路由前置层.md)、[工具契约](docs/tools.md) |

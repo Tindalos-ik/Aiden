@@ -44,19 +44,19 @@ graph TD
 
 ```powershell
 # 写 MySQL：精确导入当前演示清单。
-python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
+uv run --no-sync python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
 # 可选写 MySQL：先审阅 active FAQ；未给 limit 时导入所有启用行。
-python -m scripts.build_knowledge_base import-faq
+uv run --no-sync python -m scripts.build_knowledge_base import-faq
 # 调 embedding、写 Milvus、回填 MySQL；处理目标库全部 pending。
-python -m scripts.build_knowledge_base vectorize
+uv run --no-sync python -m scripts.build_knowledge_base vectorize
 # 只读查看状态与块。
-python -m scripts.build_knowledge_base stats
-python -m scripts.build_knowledge_base scan-pending --limit 20
-python -m scripts.build_knowledge_base chunks --limit 5
+uv run --no-sync python -m scripts.build_knowledge_base stats
+uv run --no-sync python -m scripts.build_knowledge_base scan-pending --limit 20
+uv run --no-sync python -m scripts.build_knowledge_base chunks --limit 5
 # 删除 Milvus 中由 MySQL superseded 记录定位的旧向量。
-python -m scripts.build_knowledge_base cleanup-vectors
+uv run --no-sync python -m scripts.build_knowledge_base cleanup-vectors
 # 补向量后执行同样的清理。
-python -m scripts.build_knowledge_base vectorize --cleanup
+uv run --no-sync python -m scripts.build_knowledge_base vectorize --cleanup
 ```
 
 CLI 没有 `--file`；精确文件名使用 `--pattern`。默认匹配为 `**/*.md`，会连知识目录 README 一起导入；当前演示不要省略该参数，也不要点控制台 `import-markdown-all`。
@@ -144,20 +144,23 @@ Markdown 来源为 `markdown:<相对路径>`，FAQ 为 `faq:<行 ID>`，挖掘�
 
 [`EmbeddingClient`](../backend/app/services/rag/embedding.py) 请求 `{EMBEDDING_BASE_URL}/embeddings`，按响应 `data[].index` 恢复顺序，核对条数、维度，并统一 L2 归一化。配置来源为 `EMBEDDING_BASE_URL/API_KEY/MODEL/DIMENSION/MAX_SEQ_TOKENS/TOKENIZER_PATH/BATCH_SIZE/REQUEST_TIMEOUT`，默认 BGE-M3、1024 维、8192 tokens；实际服务模型通过运行配置和健康接口核对。
 
-[`embedding_server.py`](../backend/scripts/embedding_server.py) 把 FlagEmbedding 模型提供为本机 HTTP 服务；依赖环境可用 `setup_embedding_server.ps1` 准备。准备与首次启动可能联网下载，需由部署人员明确执行。独立环境路径按实际机器替换：
+[`embedding_server.py`](../backend/scripts/embedding_server.py) 提供本机 HTTP 服务，推理依赖由 [独立 uv 项目](../backend/scripts/embedding/pyproject.toml) 管理。先准备本地权重目录或 Hugging Face 缓存，默认 `D:\hf-cache`，可用 `-HfHome` 指定。仓库根目录的 PowerShell 命令如下：
 
 ```powershell
-# 仓库根目录：安装推理环境，涉及依赖下载。
-.\backend\scripts\setup_embedding_server.ps1
-# backend 目录：前台进程，终端需保持开启。
-& '<embedding-python.exe>' scripts/embedding_server.py --model BAAI/bge-small-zh-v1.5
-# 本地健康检查。
+# 已有环境：启动本机 CPU 服务，终端保持开启。
+.\backend\scripts\setup_embedding_server.ps1 -UseExisting -Model BAAI/bge-small-zh-v1.5
+# 新环境：先在缓存齐全时生成独立项目锁，再使用未占用的目录。
+uv lock --project backend/scripts/embedding --offline --no-python-downloads
+.\backend\scripts\setup_embedding_server.ps1 -EnvDir D:\aiden-embedding-new
+# 在另一终端检查本地服务。
 Invoke-RestMethod http://127.0.0.1:8001/health
 ```
 
+`-Gpu` 选择 CUDA 12.1 依赖和 `cuda:0`；现有 GPU 环境用 `-UseExisting -Gpu`。控制台启动时可通过 `AIDEN_EMBEDDING_PYTHON` 指定独立环境的解释器。
+
 接口为 `GET /health`、`GET /v1/models`、`POST /v1/embeddings`；客户端 base URL 带 `/v1`。服务初始 `dimension=null`，第一次编码后才有实测值；控制台显示“维度待验证”，之后核对实测维度与本地 `EMBEDDING_DIMENSION` 和 Milvus 集合是否一致。
 
-CPU 使用 float32，`--fp16` 用于 GPU 配置。运行耗时、模型内存与吞吐需要在部署机器测量。有缓存且不允许下载时可在启动进程环境配置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`、`HF_HOME`；服务故障仍须报错。
+CPU 使用 float32，`--fp16` 用于 GPU 配置。运行耗时、模型内存与吞吐需要在部署机器测量。embedding 启动强制离线加载；找不到已缓存模型时，请指定准备好的本地模型目录或检查 `HF_HOME`。
 
 ## 在线混合检索与生成质量控制
 
@@ -241,14 +244,14 @@ SSE `delta` 是已经可能展示给用户的未核验草稿；最终核验和�
 
 ```powershell
 # 一轮：抽取、暂存、全局去重、入库，默认随后补向量。
-python -m scripts.mine_conversation_knowledge
+uv run --no-sync python -m scripts.mine_conversation_knowledge
 # 仅写暂存，不做全局入库。
-python -m scripts.mine_conversation_knowledge --staging-only
+uv run --no-sync python -m scripts.mine_conversation_knowledge --staging-only
 # 常驻周期任务。
-python -m scripts.mine_conversation_knowledge --interval 3600
+uv run --no-sync python -m scripts.mine_conversation_knowledge --interval 3600
 # 只读查看进度。
-python -m scripts.mine_conversation_knowledge stats
-python -m scripts.mine_conversation_knowledge list-candidates --status rejected
+uv run --no-sync python -m scripts.mine_conversation_knowledge stats
+uv run --no-sync python -m scripts.mine_conversation_knowledge list-candidates --status rejected
 ```
 
 退出码 0 表示本轮结束，1 表示遗留工作，2 表示配置/服务错误，3 表示已有实例，130 表示中断。Ctrl+C 为协作停止，当前批次可继续完成状态写入。`start.ps1` 默认不启用挖掘，须显式 `-EnableConversationMining`；定时进程独立于 API。
@@ -264,7 +267,7 @@ python -m scripts.mine_conversation_knowledge list-candidates --status rejected
 | `MINING_QUESTION_SIMILARITY/ANSWER_SIMILARITY` | 0.88 / 0.95 |
 | `MINING_MAX_SEMANTIC_QUESTIONS/REQUIRE_EMBEDDING_FOR_DEDUPE` | 500 / false |
 
-定义见 [`config/conversation_mining.py`](../backend/app/config/conversation_mining.py)。表 `conversation_mining_batches` 与 `conversation_qa_candidates` 由最终 ORM 模型定义；在 `backend` 目录执行 `python -m scripts.init_database` 可补建缺失表，字段及访问方式见 [数据层](数据层.md)。
+定义见 [`config/conversation_mining.py`](../backend/app/config/conversation_mining.py)。表 `conversation_mining_batches` 与 `conversation_qa_candidates` 由最终 ORM 模型定义；在 `backend` 目录执行 `uv run --no-sync python -m scripts.init_database` 可补建缺失表，字段及访问方式见 [数据层](数据层.md)。
 
 ## 低置信度问题审核与补库
 

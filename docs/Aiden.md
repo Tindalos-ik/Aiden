@@ -1008,4 +1008,4 @@ LangChain官方集成，和LangGraph同源，直接设置两个环境变量就�
 
 ### 接入系统
 
-旁路主题分类的 ORM、批量持久化、统计和显式人工审阅入口已有代码；表结构统一以 `models.py` 的 `Base.metadata` 为来源，在 `backend` 目录执行 `python -m scripts.init_database` 仅补建缺失表，保留现有数据且不自动修改已有列。只有显式提供已训练且版本匹配的本地artifact才能运行预测，artifact缺失会hard fail。现有6条导出未获隐私/人工标注确认；batch尚无真实模型验收，不能据此宣称已接入生产。详情见[主题分类器说明](主题分类器.md)及[运行报告](主题分类器运行报告.md)。
+旁路主题分类的 ORM、批量持久化、统计和显式人工审阅入口已有代码；表结构统一以 `models.py` 的 `Base.metadata` 为来源，在 `backend` 目录执行 `uv run --no-sync python -m scripts.init_database` 仅补建缺失表，保留现有数据且不自动修改已有列。只有显式提供已训练且版本匹配的本地artifact才能运行预测，artifact缺失会hard fail。现有6条导出未获隐私/人工标注确认；batch尚无真实模型验收，不能据此宣称已接入生产。详情见[主题分类器说明](主题分类器.md)及[运行报告](主题分类器运行报告.md)。

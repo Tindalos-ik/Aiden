@@ -51,13 +51,13 @@ Faithfulness=1.0000 表示评审模型认为答案事实获得当次召回证据
 $env:MILVUS_URI = 'http://127.0.0.1:19531'
 $env:RAG_RERANKER_MODEL = 'D:\hf-cache\bge-reranker-v2-m3'
 $env:HF_HOME = 'D:\hf-cache'
-.\.venv\Scripts\python.exe -m evals.run_customer_rag --collection knowledge_bm25 --report evals/reports/customer_rag_v1.json
+uv run --no-sync python -m evals.run_customer_rag --collection knowledge_bm25 --report evals/reports/customer_rag_v1.json
 ```
 
 旧环境从已保存报告重算检索指标的参数为：
 
 ```powershell
-.\.venv\Scripts\python.exe -m evals.run_customer_rag --recompute-from evals/reports/customer_rag_v1.json --report evals/reports/customer_rag_v1.json
+uv run --no-sync python -m evals.run_customer_rag --recompute-from evals/reports/customer_rag_v1.json --report evals/reports/customer_rag_v1.json
 ```
 
 现有 [`recompute_report()`](../run_customer_rag.py) 要求 schema_version=2、题集 hash 相同、题目/策略集合完整，因此会拒绝把此历史报告重算为当前新基线。当前检索源码导航见 [RAG](../../../docs/RAG.md)、[Milvus](../../../docs/Milvus.md)；新版报告的 MySQL/Milvus 双 manifest、来源交集和指标契约见 [评估说明](../../../docs/评估说明.md)。

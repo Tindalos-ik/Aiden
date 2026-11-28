@@ -12,7 +12,7 @@
 - **State：** 节点之间共享的运行数据。
 - **编译：** 把图定义装配成可调用对象。
 
-[requirements.txt](../backend/requirements.txt) 声明 `langgraph>=0.2.60,<2.0`。Aiden 使用固定业务条件编排多诉求流程；工具调用由服务端合成，模型负责理解和表达。当前图未采用自主 ReAct 循环或动态 MCP 发现。
+[后端 uv 项目](../backend/pyproject.toml) 声明 `langgraph>=0.2.60,<2.0`。Aiden 使用固定业务条件编排多诉求流程；工具调用由服务端合成，模型负责理解和表达。当前图未采用自主 ReAct 循环或动态 MCP 发现。
 
 ## 2. State 与局部更新
 

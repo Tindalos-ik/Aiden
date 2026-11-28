@@ -64,7 +64,7 @@ API 需在同一目标端口运行；`8100` 只是示例，执行前确认没有
 
 ## 3. 执行准备命令前确认写入范围
 
-以下为独立 remote 演示准备流程。需要 Python 3.10+、Node.js/npm、Docker Desktop/MySQL 8.4；知识问答还需要支持原生 BM25 的 Milvus 2.5+、embedding、reranker 权重与可用聊天模型。
+以下为独立 remote 演示准备流程。需要 uv、Python 3.10+、Node.js/npm、Docker Desktop 和本地 MySQL 8.4 镜像；知识问答还需要支持原生 BM25 的 Milvus 2.5+、embedding、reranker 权重与可用聊天模型。
 
 | 入口 | 写入范围 |
 | --- | --- |
@@ -88,16 +88,14 @@ if (!(Test-Path deploy/.env.mysql)) { Copy-Item deploy/.env.mysql.example deploy
 if (!(Test-Path backend/.env)) { Copy-Item backend/.env.example backend/.env }
 if (!(Test-Path frontend/.env.local)) { Copy-Item frontend/.env.example frontend/.env.local }
 cd backend
-if (!(Test-Path .venv/Scripts/python.exe)) { py -3.13 -m venv .venv }
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install -r requirements-db.txt
-.\.venv\Scripts\python.exe -m pip install -r requirements-rag.txt
+uv pip check --offline --python .venv/Scripts/python.exe
 cd ../frontend
-npm ci
+# 仅在 node_modules 尚未准备时，从本地缓存安装。
+if (!(Test-Path node_modules)) { npm ci --offline }
 cd ..
 ```
 
-编辑未提交的配置，填写实际密码和模型密钥。`backend/.env` 与 `deploy/.env.mysql` 的 `DATABASE_URL` 必须完全相同。聊天至少需要 `OPENAI_API_KEY` 和 `OPENAI_MODEL`；兼容地址由 `OPENAI_BASE_URL` 指定。使用示例 DeepSeek 工具链时显式设置 `OPENAI_THINKING_MODE=disabled`，避免思考模式对 `reasoning_content` 的要求与服务端合成工具消息冲突。不要打印密钥、Cookie、完整连接串或把凭据写进命令历史。
+后端已有环境须包含 `rag` extra 的依赖；从缓存新建环境的条件和命令见 [根目录 README](../README.md#51-配置和依赖)。编辑未提交的配置，填写实际密码和模型密钥。`backend/.env` 与 `deploy/.env.mysql` 的 `DATABASE_URL` 必须完全相同。聊天至少需要 `OPENAI_API_KEY` 和 `OPENAI_MODEL`；兼容地址由 `OPENAI_BASE_URL` 指定。使用示例 DeepSeek 工具链时显式设置 `OPENAI_THINKING_MODE=disabled`，避免思考模式对 `reasoning_content` 的要求与服务端合成工具消息冲突。不要打印密钥、Cookie、完整连接串或把凭据写进命令历史。
 
 ### 3.2 初始化当前数据库的模型表
 
@@ -106,19 +104,19 @@ cd ..
 仓库 Compose 只部署 MySQL；先在本地配置好密码，再执行：
 
 ```powershell
-docker compose --env-file deploy/.env.mysql -f deploy/compose.mysql.yml up -d mysql
+docker compose --env-file deploy/.env.mysql -f deploy/compose.mysql.yml up -d --pull never mysql
 ```
 
 最终结构以 `backend/app/persistence/mysql/models.py` 的 `Base.metadata` 为唯一来源。初始化入口沿用 `app.config` 的 settings 加载方式读取 `backend/.env`，只补建缺失表，不改变已有列、索引或约束；缺列不能靠重复初始化修复。
 
-在 `backend` 目录执行 `python -m scripts.init_database`。普通演示用户脚本需要进程 `DATABASE_URL`，随后从本地配置捕获赋值，缺项立即停止：
+在 `backend` 目录执行 `uv run --no-sync python -m scripts.init_database`。普通演示用户脚本需要进程 `DATABASE_URL`，随后从本地配置捕获赋值，缺项立即停止：
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m scripts.init_database
-$env:DATABASE_URL = (& .\.venv\Scripts\python.exe -c "import sys; from dotenv import dotenv_values; url=(dotenv_values('.env', interpolate=False).get('DATABASE_URL') or '').strip(); sys.exit('Missing DATABASE_URL in backend/.env') if not url else None; print(url)")
+uv run --no-sync python -m scripts.init_database
+$env:DATABASE_URL = (uv run --no-sync python -c "import sys; from dotenv import dotenv_values; url=(dotenv_values('.env', interpolate=False).get('DATABASE_URL') or '').strip(); sys.exit('Missing DATABASE_URL in backend/.env') if not url else None; print(url)")
 if ($LASTEXITCODE -ne 0 -or !$env:DATABASE_URL) { throw 'Cannot load DATABASE_URL; stop preparation.' }
-.\.venv\Scripts\python.exe -m scripts.init_demo_users
+uv run --no-sync python -m scripts.init_demo_users
 cd ..
 ```
 
@@ -152,7 +150,7 @@ SELECT policy_key, version, is_active, effective_from, effective_until FROM poli
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m scripts.init_staff_user
+uv run --no-sync python -m scripts.init_staff_user
 cd ..
 ```
 
@@ -188,20 +186,20 @@ Invoke-RestMethod http://127.0.0.1:8001/health
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9092/healthz
 ```
 
-先确认现有服务的模型、维度、Milvus schema。若没有 embedding 服务，另开窗口从 `backend` 启动，首次加载可能下载模型：
+先确认现有服务的模型、维度、Milvus schema。若没有 embedding 服务，先按 [RAG 说明](../docs/RAG.md#embedding-服务)准备独立环境与本地权重，再从仓库根目录另开窗口启动：
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.embedding_server --model BAAI/bge-small-zh-v1.5 --port 8001 --device cpu --max-length 512
+.\backend\scripts\setup_embedding_server.ps1 -UseExisting -Model BAAI/bge-small-zh-v1.5 -Port 8001
 ```
 
 基线只导入 `backend/knowledge/商品FAQ.md`，全文均为演示口径，不作为正式商家授权。不执行全目录导入，不把其他中英文退货政策、售后手册或商品文档混入基线：
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
-.\.venv\Scripts\python.exe -m scripts.build_knowledge_base vectorize
-.\.venv\Scripts\python.exe -m scripts.build_knowledge_base stats
-.\.venv\Scripts\python.exe -m scripts.build_knowledge_base scan-pending
+uv run --no-sync python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
+uv run --no-sync python -m scripts.build_knowledge_base vectorize
+uv run --no-sync python -m scripts.build_knowledge_base stats
+uv run --no-sync python -m scripts.build_knowledge_base scan-pending
 cd ..
 ```
 
@@ -218,7 +216,7 @@ $env:FASTAPI_PORT = '8100'
 
 脚本固定前端 `127.0.0.1:5173`，强制 remote、`/api` 与同一后端代理目标；后端使用稳定进程，无自动 reload。修改源码后应等待任务完成并重启。Ctrl+C 清理该脚本启动的 API/Vite/可选挖掘进程，MySQL 保持运行。日志位于 `backend/.tmp/api.*.log` 和 `vite.*.log`。
 
-独立启动可在 `backend` 窗口运行 ` .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8100`，另一个 `frontend` 窗口按第 2 节设代理后 `npm run dev`。长任务期间避免 reload。
+独立启动可在 `backend` 窗口运行 ` uv run --no-sync python -m uvicorn app.main:app --host 127.0.0.1 --port 8100`，另一个 `frontend` 窗口按第 2 节设代理后 `npm run dev`。长任务期间避免 reload。
 
 建议逐项观察：
 

@@ -29,11 +29,11 @@ FastAPI 负责把 HTTP 请求映射到 Python 函数，解析参数、校验输�
 在一个单独练习目录中执行：
 
 ```powershell
-py -3.10 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "fastapi[standard]"
+uv init --bare --offline --no-python-downloads
+uv add --offline --no-python-downloads "fastapi[standard]"
 ```
 
-没有 py 启动器时使用已安装的 Python 3.10 或更新版本的 python 命令。Aiden 自身依赖由 [requirements.txt](../backend/requirements.txt) 管理，声明 `fastapi>=0.115,<1.0`、`uvicorn[standard]>=0.30,<1.0`。
+练习需要本机已有 Python 3.10+ 和 FastAPI 所用的缓存。Aiden 自身依赖由 [后端 uv 项目](../backend/pyproject.toml) 声明，包括 `fastapi>=0.115,<1.0`、`uvicorn[standard]>=0.30,<1.0`。
 
 ### 2.2 保存 main.py
 
@@ -95,7 +95,7 @@ def read_item(item_id: int) -> ItemOut:
 在练习目录执行：
 
 ```powershell
-.\.venv\Scripts\fastapi.exe dev main.py
+uv run --offline --no-python-downloads --locked fastapi dev main.py
 ```
 
 打开终端显示地址的 `/docs`，展开 POST /items，选择 Try it out，提交：
@@ -271,8 +271,8 @@ data: {}
 根目录 [start.ps1](../start.ps1) 检查本地配置，准备 MySQL、模型表与演示用户，再启动 API 和前端。模型表初始化读取 `backend/.env`，仅补建当前数据库中的缺失表，不清空数据、不自动修改已有列。Milvus 需要独立部署；配置见 [数据库](数据库.md)、[Milvus](Milvus.md)。手动启动后端时，先在 backend 目录初始化模型表，再启动 API：
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.init_database
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+uv run --no-sync python -m scripts.init_database
+uv run --no-sync python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 该命令与启动脚本默认均不开热重载。控制台后台任务和内存进度属于 API worker；reload 重启会中断任务，并触发清理该进程拥有的本地向量子进程。进行长任务时，待任务结束再手动重启。

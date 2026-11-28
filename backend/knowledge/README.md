@@ -25,7 +25,7 @@
 在 `backend/` 中按精确文件名导入：
 
 ```powershell
-python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
+uv run --no-sync python -m scripts.build_knowledge_base import-markdown --directory ./knowledge --pattern '商品FAQ.md'
 ```
 
 CLI 提供 `--directory` 和 `--pattern`，没有 `--file`。员工单文档入口也选择 `商品FAQ.md`。控制台的 `import-markdown-all` 和 CLI 缺省的 `**/*.md` 会扩大导入范围，包含本 README，当前基线使用上面的精确模式。FAQ 表导入是独立可选阶段，`import-faq` 读取 active 行，执行前先只读审阅待导入范围。

@@ -6,7 +6,7 @@
 
 LLM 接受消息并返回消息，数据库工具接受业务参数并返回事实。LangChain 提供统一的模型接口、消息类型、Runnable 和工具描述，让这些组件能够组合。Aiden 用它调用模型、表达工具调用与结果，并通过 LangGraph 编排业务流程。
 
-[requirements.txt](../backend/requirements.txt) 声明 `langchain>=1.0,<2.0`、`langchain-openai>=0.2.10,<2.0`；代码也直接导入 `langchain_core` 接口。声明范围用于依赖解析，实际安装版本由本地环境决定。
+[后端 uv 项目](../backend/pyproject.toml) 声明 `langchain>=1.0,<2.0`、`langchain-openai>=0.2.10,<2.0`；`langchain-core` 也单独声明，供源码中的 `langchain_core` 导入使用。声明范围用于依赖解析，实际安装版本由本地环境决定。
 
 ## 2. Messages：保留角色与调用关系
 
