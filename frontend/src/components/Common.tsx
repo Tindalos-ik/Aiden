@@ -1,12 +1,14 @@
-import { useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { Avatar, Button, Dropdown, Modal, Tag, Typography, message } from 'antd';
+/** 品牌、账号栏、会话状态和连接提示。 */
+import { useState, type ReactNode } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { Avatar, Dropdown, Modal, Tag, Typography, message } from 'antd';
 import { CustomerServiceOutlined, DownOutlined, LogoutOutlined, ReloadOutlined, RobotOutlined } from '@ant-design/icons';
 import { api, apiMode } from '../api';
-import type { Actor } from '../types';
+import type { Actor, ConversationStatus } from '../types';
 
 export function Brand({ compact = false }: { compact?: boolean }) {
-  return <div className={`brand ${compact ? 'brand-compact' : ''}`}><span className="brand-mark"><span /><span /><span /><span /></span><span className="brand-name">aiden<span>support</span></span></div>;
+  return <span className={`brand${compact ? ' brand-compact' : ''}`}><img className="brand-mark" src={`${import.meta.env.BASE_URL}aiden-mark.svg`} width="32" height="32" alt="" /><span className="brand-name">Aiden</span></span>;
 }
 
 export function ModePill() {
@@ -15,7 +17,7 @@ export function ModePill() {
     : null;
 }
 
-export function StatusPill({ status }: { status: 'bot' | 'waiting' | 'staff' | 'closed' }) {
+export function StatusPill({ status }: { status: ConversationStatus }) {
   const map = {
     bot: { text: 'Aiden 服务中', cls: 'status-bot' },
     waiting: { text: '等待人工接入', cls: 'status-waiting' },
@@ -25,9 +27,13 @@ export function StatusPill({ status }: { status: 'bot' | 'waiting' | 'staff' | '
   return <Tag className={`status-tag ${map[status].cls}`}><span className="status-dot" />{map[status].text}</Tag>;
 }
 
-export function PageHeader({ actor }: { actor: Actor }) {
+type PageHeaderProps = { actor: Actor; context?: string; sectionLabel?: string; navigationToggle?: ReactNode };
+
+/** actor 为登录身份；context、sectionLabel 和 navigationToggle 由工作台窗口决定。 */
+export function PageHeader({ actor, context, sectionLabel, navigationToggle }: PageHeaderProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const reset = () => Modal.confirm({
     title: '重置演示数据？',
@@ -37,7 +43,7 @@ export function PageHeader({ actor }: { actor: Actor }) {
     okButtonProps: { danger: true },
     onOk: async () => {
       setBusy(true);
-      try { await api.resetDemoData(); message.success('演示数据已恢复'); }
+      try { await api.resetDemoData(); await queryClient.invalidateQueries(); message.success('演示数据已恢复'); }
       catch (error) { message.error(error instanceof Error ? error.message : '重置失败'); }
       finally { setBusy(false); }
     },
@@ -45,19 +51,19 @@ export function PageHeader({ actor }: { actor: Actor }) {
   const logout = async () => {
     try { await api.logout(); }
     catch (error) { message.error(error instanceof Error ? error.message : '退出失败'); return; }
+    queryClient.clear();
     navigate('/login', { replace: true });
   };
   return <header className="app-topbar">
-    <div className="topbar-left"><Brand compact /><span className="topbar-divider" /><span className="workspace-label">{location.pathname.includes('/service') ? '售后与工单' : actor.role === 'staff' ? location.pathname.startsWith('/staff/observability') ? '观测与用量' : location.pathname.startsWith('/staff/topics') ? '旁路主题分类' : location.pathname.startsWith('/staff/reviews') ? '问题审核队列' : location.pathname.startsWith('/staff/evals') ? 'RAG 评估' : location.pathname.startsWith('/staff/rag') ? 'RAG 建库控制台' : '人工客服工作台' : '智能订单客服'}</span></div>
+    <div className="topbar-left">{navigationToggle}{context ? <><span className="workspace-context">{context}</span><span className="workspace-separator" aria-hidden="true">/</span><span className="workspace-label">{sectionLabel}</span></> : <><Brand /><span className="workspace-label">智能订单客服</span></>}</div>
     <div className="topbar-right"><ModePill />
-      {actor.role !== 'staff' && <Button type="text" onClick={() => navigate('/app/service')}>售后与工单</Button>}
-      {actor.role !== 'staff' && location.pathname.includes('/service') && <Button type="text" onClick={() => navigate('/app')}>返回会话</Button>}
+      {!context && actor.role === 'user' && <Link className="topbar-user-link" to={location.pathname === '/app/service' ? '/app' : '/app/service'}>{location.pathname === '/app/service' ? '返回会话' : '售后与工单'}</Link>}
       <Dropdown menu={{ items: [
         { key: 'identity', label: <span>{actor.name} · {actor.role === 'staff' ? '客服专员' : '普通用户'}</span>, disabled: true },
         ...(apiMode === 'mock' ? [{ key: 'reset', label: '重置演示数据', icon: <ReloadOutlined />, disabled: busy, onClick: reset }] : []),
         { key: 'logout', label: '退出登录', icon: <LogoutOutlined />, onClick: logout },
       ] }} trigger={['click']}>
-        <button className="account-trigger"><Avatar size={32} style={{ backgroundColor: actor.avatarColor || '#5b68c8' }}>{actor.name.slice(0, 1)}</Avatar><span className="account-name">{actor.name}</span><DownOutlined className="account-chevron" /></button>
+        <button type="button" className="account-trigger" aria-label={`${actor.name}，打开账号菜单`}><Avatar size={30} className="account-avatar">{actor.name.slice(0, 1)}</Avatar><span className="account-name">{actor.name}</span><DownOutlined className="account-chevron" /></button>
       </Dropdown>
     </div>
   </header>;

@@ -1,6 +1,8 @@
+/** 保留账号与角色认证，用统一主题展示登录表单。 */
 import { useState } from 'react';
 import { Button, Card, Form, Input, Radio, Tag, Typography, message } from 'antd';
 import { ArrowRightOutlined, CustomerServiceOutlined, LockOutlined, MailOutlined, RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
+import { SupportArtwork } from '../components/SupportArtwork';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { api, apiMode } from '../api';
@@ -15,6 +17,7 @@ export function LoginPage() {
   const login = useMutation({
     mutationFn: (input: LoginInput) => api.login(input),
     onSuccess: (actor) => {
+      queryClient.clear();
       queryClient.setQueryData(['me'], actor);
       navigate(actor.role === 'staff' ? '/staff' : '/app', { replace: true });
     },
@@ -28,17 +31,13 @@ export function LoginPage() {
       <div className="login-aside-inner">
         <Brand />
         <div className="login-aside-copy">
-          <div className="eyebrow"><span className="eyebrow-line" />订单服务 · 更懂你的每一步</div>
-          <h1>让每一次<br /><span>服务都恰到好处。</span></h1>
-          <p>Aiden 帮你看订单、追物流，也随时为你连接真人客服。</p>
-          <div className="login-benefits">
-            <div><span className="benefit-icon"><RobotOutlined /></span><span><b>智能订单助手</b><small>查询订单、物流与售后进度</small></span></div>
-            <div><span className="benefit-icon benefit-human"><CustomerServiceOutlined /></span><span><b>人工客服接力</b><small>需要更多帮助时，在会话中联系专员</small></span></div>
-          </div>
+          <div className="eyebrow"><span className="eyebrow-line" />智能订单客服</div>
+          <h1>从下单到售后，<br />有问题就问 Aiden。</h1>
+          <p>查询订单、追踪物流、查看售后进度。需要更多帮助时，可在会话中联系人工客服。</p>
         </div>
-        <div className="login-aside-footer"><SafetyCertificateOutlined /> 订单隐私受保护 <span>·</span> 服务记录可追溯</div>
+        <SupportArtwork className="login-artwork" />
+        <div className="login-aside-footer"><SafetyCertificateOutlined /> 订单与售后信息仅对本人及获授权员工可见</div>
       </div>
-      <div className="aside-decoration aside-decoration-one" /><div className="aside-decoration aside-decoration-two" />
     </section>
     <section className="login-main">
       <div className="login-panel">
