@@ -1,3 +1,4 @@
+/** 路由、登录角色检查与 API 查询缓存。 */
 import { useEffect } from 'react';
 import { Alert, Button } from 'antd';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -5,6 +6,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { api, apiMode } from './api';
 import { LoginPage } from './pages/LoginPage';
 import { UserWorkspace } from './pages/UserWorkspace';
+import { StaffDashboard, UserDashboard } from './pages/DashboardPages';
 import { StaffWorkspace } from './pages/StaffWorkspace';
 import { UserServicePage, StaffServicePage } from './pages/ServicePages';
 import { RagConsole } from './pages/RagConsole';
@@ -75,10 +77,10 @@ function AppRoutes() {
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/" element={<Landing />} />
-      <Route path="/app" element={<RoleGate role="user"><UserWorkspace /></RoleGate>} />
+      <Route path="/app" element={<RoleGate role="user"><UserDashboard /></RoleGate>} />
       <Route path="/app/service" element={<RoleGate role="user"><UserServicePage /></RoleGate>} />
       <Route path="/app/:conversationId" element={<RoleGate role="user"><UserWorkspace /></RoleGate>} />
-      <Route path="/staff" element={<RoleGate role="staff"><StaffWorkspace /></RoleGate>} />
+      <Route path="/staff" element={<RoleGate role="staff"><StaffDashboard /></RoleGate>} />
       <Route path="/staff/service" element={<RoleGate role="staff"><StaffServicePage /></RoleGate>} />
       <Route path="/staff/rag" element={<RoleGate role="staff"><RagConsole /></RoleGate>} />
       <Route path="/staff/reviews" element={<RoleGate role="staff"><ReviewQueue /></RoleGate>} />
