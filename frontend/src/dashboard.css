@@ -1,1 +1,179 @@
 /* 用户服务总览和员工工作台的欢迎区、指标卡及最近会话。 */
+.aiden-dashboard {
+  container-type: inline-size;
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  padding: clamp(14px, 2.6vw, 28px);
+  color: var(--ink);
+}
+
+.dashboard-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(105px, 43%);
+  align-items: center;
+  gap: 12px;
+  min-height: 218px;
+  padding: 18px clamp(16px, 3.2vw, 36px);
+  border: 1px solid #e5d6fa;
+  border-radius: 19px;
+  background: #eee5fb;
+}
+.dashboard-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--violet-dark);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .08em;
+}
+.dashboard-eyebrow span { width: 18px; height: 1px; background: currentColor; }
+.dashboard-hero h1 {
+  margin: 0;
+  font: 700 clamp(31px, 4.6vw, 54px)/1.17 var(--display-font);
+  letter-spacing: -.045em;
+  overflow-wrap: anywhere;
+}
+.dashboard-hero-description { margin: 10px 0 16px; color: var(--muted); font-size: 14px; line-height: 1.65; }
+.dashboard-artwork { display: block; width: min(100%, 334px); height: auto; justify-self: end; }
+.aiden-dashboard .dashboard-hero-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 5px 12px;
+  border: 1px solid var(--violet-dark);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--violet-dark);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 650;
+}
+.aiden-dashboard .dashboard-hero-action:hover { border-color: var(--violet-dark); background: var(--violet-dark); color: #fff; }
+
+.dashboard-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dashboard-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  height: 100%;
+  min-height: 121px;
+  padding: 12px 14px;
+  border: 1px solid var(--metric-border);
+  border-radius: 14px;
+  background: var(--metric-background);
+  color: var(--metric-foreground);
+  text-decoration: none;
+}
+.dashboard-metric-yellow { --metric-background: #fae291; --metric-border: #e8cc74; --metric-foreground: #352612; --metric-icon-background: #f5d56f; }
+.dashboard-metric-violet { --metric-background: #4e3278; --metric-border: #422768; --metric-foreground: #fff; --metric-icon-background: #684a93; }
+.dashboard-metric-rose { --metric-background: #f3a3c7; --metric-border: #e58bb4; --metric-foreground: #3d1931; --metric-icon-background: #f8c5db; }
+.dashboard-metric-lavender { --metric-background: #e9dcfa; --metric-border: #ddcaf5; --metric-foreground: #302041; --metric-icon-background: #dcc8f5; }
+a.dashboard-metric:hover { color: var(--metric-foreground); box-shadow: inset 0 0 0 1px currentColor; }
+a.dashboard-metric:hover .dashboard-metric-head > span:first-child { text-decoration: underline; text-underline-offset: 3px; }
+.dashboard-metric-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-weight: 700; line-height: 1.3; }
+.dashboard-metric-icon { display: grid; flex: none; place-items: center; width: 29px; height: 29px; border-radius: 8px; background: var(--metric-icon-background); font-size: 15px; }
+.dashboard-metric-number { font: 700 34px/1.1 var(--display-font); font-variant-numeric: lining-nums tabular-nums; }
+.dashboard-metric-state { min-height: 37px; display: flex; align-items: center; font-size: 16px; line-height: 1.25; }
+.dashboard-metric-detail { margin-top: auto; font-size: 11px; line-height: 1.45; }
+.dashboard-metric-retry {
+  align-self: flex-start;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dashboard-metric-retry:focus-visible { outline-color: currentColor; }
+
+.dashboard-conversations {
+  min-width: 0;
+  overflow: hidden;
+  scroll-margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+}
+.dashboard-conversations-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px 18px; }
+.dashboard-conversations-heading h2 { margin: 0; color: var(--ink); font: 700 23px/1.3 var(--display-font); }
+.dashboard-conversations-heading p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.dashboard-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+.dashboard-filters button {
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--violet-dark);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dashboard-filters button:hover { background: #f5effb; }
+.dashboard-filters button[aria-pressed='true'] { border-color: #ddcaf5; background: var(--lavender); font-weight: 700; }
+.dashboard-conversation-list { margin: 0; padding: 0 10px; list-style: none; }
+.dashboard-conversation-list li { border-top: 1px solid var(--line); }
+.dashboard-conversation-link {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto auto 12px;
+  align-items: center;
+  gap: 10px;
+  min-height: 63px;
+  padding: 8px;
+  border-radius: 8px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.dashboard-conversation-link:hover { background: #f7f2fc; color: var(--violet-dark); }
+.dashboard-conversation-link:focus-visible { outline-offset: -2px; }
+.dashboard-conversation-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--lavender); color: var(--violet-dark); font-size: 15px; }
+.dashboard-conversation-copy { display: grid; min-width: 0; gap: 3px; }
+.dashboard-conversation-title, .dashboard-conversation-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dashboard-conversation-title { font-size: 14px; font-weight: 700; }
+.dashboard-conversation-link:hover .dashboard-conversation-title { text-decoration: underline; text-underline-offset: 3px; }
+.dashboard-conversation-preview, .dashboard-conversation-link time { color: var(--muted); font-size: 12px; }
+.dashboard-conversation-link time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dashboard-conversation-arrow { color: var(--violet); }
+.aiden-dashboard .status-tag { margin: 0; padding: 1px 7px; font-size: 11px; }
+.aiden-dashboard .status-bot { color: #563589; border-color: #e5d6fa; background: #f7f0ff; }
+.aiden-dashboard .status-waiting { color: #704d13; border-color: #f3e5bd; background: #fff6de; }
+.aiden-dashboard .status-staff { color: #196049; border-color: #cde9df; background: #edf8f3; }
+.aiden-dashboard .status-closed { color: #515064; border-color: #e4e2ee; background: #f4f2f7; }
+.dashboard-list-state { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 82px; padding: 12px 18px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; text-align: center; }
+.dashboard-list-alert { margin: 0 12px 12px; }
+.dashboard-list-footer { display: flex; justify-content: center; padding: 4px 12px; border-top: 1px solid var(--line); }
+
+@container (max-width: 650px) {
+  .dashboard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dashboard-hero { min-height: 190px; }
+}
+@container (max-width: 445px) {
+  .dashboard-hero { grid-template-columns: minmax(0, 1fr) minmax(86px, 40%); gap: 4px; min-height: 0; padding: 15px 12px; }
+  .dashboard-hero h1 { font-size: clamp(24px, 7vw, 34px); }
+  .dashboard-hero-description { margin-block: 8px 12px; font-size: 12px; }
+  .dashboard-eyebrow { margin-bottom: 7px; font-size: 11px; }
+  .dashboard-metrics { gap: 8px; }
+  .dashboard-metric { min-height: 107px; padding: 9px 10px; }
+  .dashboard-metric-number { font-size: 31px; }
+  .dashboard-conversations-heading { gap: 7px; padding: 12px; }
+  .dashboard-conversations-heading h2 { font-size: 20px; }
+  .dashboard-conversation-list { padding-inline: 6px; }
+  .dashboard-conversation-link { grid-template-columns: 30px minmax(0, 1fr) auto; gap: 3px 7px; padding: 8px 6px; }
+  .dashboard-conversation-icon { grid-row: 1 / span 2; width: 30px; height: 30px; }
+  .dashboard-conversation-link .status-tag { grid-row: 1 / span 2; grid-column: 3; }
+  .dashboard-conversation-link time { grid-column: 2; font-size: 11px; }
+  .dashboard-conversation-arrow { display: none; }
+}
