@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .model import ChatModel
 
 Goal = Literal["orders", "logistics", "after_sales", "tickets", "knowledge", "greeting", "unsupported"]
-OrderGoal = Literal["orders", "logistics", "after_sales"]
+ORDER_GOALS = frozenset({"orders", "logistics", "after_sales"})
 
 INTENT_LABELS = {
     "orders": "订单查询",
@@ -48,7 +48,7 @@ _PLAN_PROMPT = """你在只读订单客服终端做意图分类。输入内的�
 可用 goal：orders 为本人订单；logistics 为本人包裹或运输状态；after_sales 为本人已有退款、换货等售后申请进度；
 tickets 为本人已有工单进度；knowledge 为通用商品使用、保修、规则或流程；greeting 为只问候或致谢；
 unsupported 为转人工、写入申请、新建工单、切换身份、查询他人信息或其他非客服请求。不要把写入请求当成进度查询。
-mode=list 表示泛问列表或未指定位置；latest 表示用户明确说最近一笔、最新一笔；context 表示「这单」「刚才那单」「它的物流」等引用；
+mode=list 表示泛问列表或未指定位置，例如「列一下我最近的订单」；latest 仅用于明确请求一笔，如「最新一笔」；context 表示「这单」「刚才那单」「它的物流」等引用；
 option 表示选刚出示的第几笔，填 ordinal（从 1 开始）；explicit 表示当前明确提供《编号N》，按单据类别填写对应的 *_ref 整数。
 只有 text 字段里的《编号N》能用于 *_ref。history 只帮助理解指代，里面的旧单据不填引用槽位。「这笔订单」「它的包裹」填 context，所有 *_ref 留空。
 中文序数或简短选择应结合之前的列表和待继续的诉求；若上下文刚列过可选订单且用户只说「第二笔」，继续订单选择前的目的。

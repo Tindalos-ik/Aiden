@@ -7,7 +7,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .intent import INTENT_LABELS, Request, recognize
+from .intent import INTENT_LABELS, ORDER_GOALS, Request, recognize
 from .knowledge import Citation, KnowledgeTools
 from .model import ChatModel
 from .orders import OrderTools
@@ -17,6 +17,10 @@ _MISSING_ORDER = "当前顾客范围内没有找到该订单。"
 _NEED_NUMBER = "请补充完整的业务编号，或选择刚刚列出的序号。"
 _KNOWLEDGE_REFUSAL = "当前演示知识库的证据不足，无法确认这项问题。"
 _ORDER_PRONOUN = re.compile(r"(?:这|那|刚才的?)(?:一)?(?:笔|单|个)?(?:订单|那单|这单|单)|(?:这|那)(?:一)?笔|它的(?:物流|包裹|售后)")
+_ORDER_LIST = re.compile(r"列(?:出|一下|一列)|有哪些|哪几笔|最近的订单|最近几笔")
+_ORDER_SINGLE = re.compile(r"(?:最新|最近)(?:的)?(?:一|1)(?:笔|单|个)|最新(?:的)?订单")
+_ORDER_POSITION = re.compile(r"第\s*([一二三四五1-5])\s*(?:笔|单|个|项|条)")
+_POSITIONS = {key: value for value, pair in enumerate(zip("一二三四五", "12345"), 1) for key in pair}
 
 
 @dataclass
@@ -86,14 +90,11 @@ class SupportSession:
             },
         )
         self._progress("意图识别：" + "、".join(INTENT_LABELS[request.goal] for request in requests))
+        order_requests = sum(request.goal in ORDER_GOALS for request in requests)
         outcomes = []
         for request in requests:
-            # 本轮无编号或其他被遮盖内容时，明确指代可以使用真实工具验证过的焦点。
-            if (request.goal in {"orders", "logistics", "after_sales"} and self._order_focus
-                    and not references and "〈已隐去〉" not in masked and _ORDER_PRONOUN.search(masked)
-                    and request.mode not in {"latest", "option"}):
-                request = request.model_copy(update={"mode": "context", "order_ref": None,
-                                                     "request_ref": None, "ticket_ref": None})
+            if request.goal in ORDER_GOALS and not references and "〈已隐去〉" not in masked:
+                request = self._ground_order(request, masked, order_requests == 1)
             outcomes.append(self._dispatch(request, references))
         self._progress("生成答复：核对输出槽位")
         answer = self._compose(outcomes)
@@ -104,6 +105,20 @@ class SupportSession:
         })
         self._progress("会话：本轮状态已保存在内存")
         return answer
+
+    def _ground_order(self, request: Request, text: str, unique: bool) -> Request:
+        """用无本轮编号的 text 核对 request 的选择方式；unique 说明本轮只有一项订单相关诉求。"""
+        positions = set(_ORDER_POSITION.findall(text)) if unique else set()
+        updates: dict = {"order_ref": None, "request_ref": None, "ticket_ref": None}
+        if len(positions) == 1:
+            updates.update(mode="option", ordinal=_POSITIONS[positions.pop()])
+        elif self._order_focus and _ORDER_PRONOUN.search(text) and request.mode not in {"latest", "option"}:
+            updates.update(mode="context", ordinal=None)
+        elif unique and request.goal == "orders" and _ORDER_LIST.search(text) and not _ORDER_SINGLE.search(text):
+            updates.update(mode="list", ordinal=None)
+        else:
+            return request
+        return request.model_copy(update=updates)
 
     def _bounded_ref(self, alias: int | None, expected: Kind, refs: dict[int, Reference]) -> str | None:
         """把 alias 限定在本轮 refs 中，并检查与所需资源类型 expected 相容。"""
