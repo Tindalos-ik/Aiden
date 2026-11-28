@@ -6,24 +6,34 @@
 
 需要 Windows x64、现有 CPython 3.12 和 uv 缓存，以及可访问的 MySQL 与 OpenAI 兼容对话模型。知识咨询还需已有的 Milvus 集合和配套 MySQL 知识表。启动前无需运行 Aiden Web 服务。
 
-在本工作树根目录执行：
+### 已准备好环境
+
+如果依赖已同步、`.env` 已配置，直接在本工作树根目录启动：
 
 ```powershell
-uv venv --offline --no-python-downloads --python 3.12
-uv pip sync --offline --no-python-downloads --only-binary ':all:' pylock.toml
-Copy-Item .env.example .env
+uv run --no-sync --offline --env-file .env python -B -m aiden_demo
 ```
 
-编辑本地 [.env.example](.env.example) 的副本：
+### 首次准备
+
+在本工作树根目录执行。仅在缺少 `.venv` 时创建环境，仅在缺少 `.env` 时复制配置模板：
+
+```powershell
+if (-not (Test-Path -LiteralPath .venv)) {
+    uv venv --offline --no-python-downloads --python 3.12
+}
+uv pip sync --offline --no-python-downloads --only-binary ':all:' pylock.toml
+if (-not (Test-Path -LiteralPath .env)) {
+    Copy-Item -LiteralPath .env.example -Destination .env
+}
+```
+
+在本地配置中填写 [.env.example](.env.example) 列出的参数，完成后执行上面的启动命令：
 
 - `DATABASE_URL`：现有业务 MySQL，建议使用具备所需查询权限的专用只读账户；`AIDEN_DEMO_CUSTOMER_ID`：库内已有的演示顾客 ID。仅可信操作者可配置该环境。
 - `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY`：获准接收此次演示数据的聊天模型。`OPENAI_THINKING_MODE` 留空时使用提供方默认值；像 DeepSeek 这样的兼容服务可显式设置 `disabled`。
 - `MILVUS_URI`、`MILVUS_KNOWLEDGE_COLLECTION`：已建索引的 Milvus REST 地址与集合。向量主键须对应 MySQL 当前有效的知识块。可设置 `AIDEN_DEMO_KNOWLEDGE_DATABASE_URL` 单独连接知识库；空值沿用业务库。`AIDEN_DEMO_PUBLIC_KNOWLEDGE` 是经批准可对外展示并发送给模型的 Markdown 相对路径清单，逗号分隔。
 - 默认 `hybrid` 模式要求 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_DIMENSION` 与建库环境一致。若只准备了 Milvus 中文稀疏索引，显式设置 `AIDEN_DEMO_KNOWLEDGE_STRATEGY=bm25`，无需向量编码服务。检索故障会结束当前会话。
-
-```powershell
-uv run --no-sync --offline --env-file .env python -B -m aiden_demo
-```
 
 可以直接输入「列一下我最近的订单」「第二笔订单的物流呢？」「冰箱的整机保修多久？」。`/exit` 或输入结束（EOF）可退出。脚本可将 UTF-8 问题逐行送入标准输入：客服答复走标准输出，阶段、工具与简要状态走标准错误。请勿输入电话、地址、密钥等隐私。终端不会持久化聊天；如果主动重定向输出，请妥善处理读取到的业务摘要。
 
