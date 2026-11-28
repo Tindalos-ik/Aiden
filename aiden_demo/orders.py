@@ -27,6 +27,26 @@ _LOGISTICS = text("""
     ORDER BY s.shipped_at, s.id, e.occurred_at, e.id
 """)
 
+_AFTER_SALES = text("""
+    SELECT a.request_no, o.order_no, a.request_type, a.status, a.requested_amount,
+           a.created_at, a.resolved_at
+    FROM after_sale_requests AS a
+    JOIN orders AS o ON o.id = a.order_id AND o.user_id = a.user_id
+    WHERE a.user_id = :customer_id
+      AND (:request_no IS NULL OR a.request_no = :request_no)
+      AND (:order_no IS NULL OR o.order_no = :order_no)
+    ORDER BY a.created_at DESC, a.id DESC
+    LIMIT 5
+""")
+
+_TICKETS = text("""
+    SELECT t.ticket_no, t.status, t.created_at, t.resolved_at, t.closed_at
+    FROM tickets AS t
+    WHERE t.user_id = :customer_id AND (:ticket_no IS NULL OR t.ticket_no = :ticket_no)
+    ORDER BY t.created_at DESC, t.id DESC
+    LIMIT 5
+""")
+
 
 def _json_value(value: object) -> object:
     """转换数据库标量 value，以 UTC 时间字符串和精确十进制金额供 JSON 使用。"""
@@ -84,3 +104,11 @@ class OrderTools:
                     {"status": row["event_status"], "occurred_at": row["occurred_at"]}
                 )
         return {"found": bool(rows), "shipments": list(shipments.values())}
+
+    def after_sales(self, order_no: str | None = None, request_no: str | None = None) -> list[dict]:
+        """查本人售后进度；用 order_no 或 request_no 缩小范围，无过滤时返回最近五条。"""
+        return self._select(_AFTER_SALES, order_no=order_no, request_no=request_no)
+
+    def tickets(self, ticket_no: str | None = None) -> list[dict]:
+        """用 ticket_no 查本人工单进度；省略编号时返回最近五条。"""
+        return self._select(_TICKETS, ticket_no=ticket_no)
