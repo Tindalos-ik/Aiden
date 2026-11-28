@@ -1,6 +1,6 @@
 /** 品牌、账号栏、会话状态和连接提示。 */
 import { useState, type ReactNode } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Avatar, Dropdown, Modal, Tag, Typography, message } from 'antd';
 import { CustomerServiceOutlined, DownOutlined, LogoutOutlined, ReloadOutlined, RobotOutlined } from '@ant-design/icons';
@@ -27,12 +27,11 @@ export function StatusPill({ status }: { status: ConversationStatus }) {
   return <Tag className={`status-tag ${map[status].cls}`}><span className="status-dot" />{map[status].text}</Tag>;
 }
 
-type PageHeaderProps = { actor: Actor; context?: string; sectionLabel?: string; navigationToggle?: ReactNode };
+type PageHeaderProps = { actor: Actor; context: string; sectionLabel: string; navigationToggle: ReactNode };
 
 /** actor 为登录身份；context、sectionLabel 和 navigationToggle 由工作台窗口决定。 */
 export function PageHeader({ actor, context, sectionLabel, navigationToggle }: PageHeaderProps) {
   const navigate = useNavigate();
-  const location = useLocation();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const reset = () => Modal.confirm({
@@ -55,9 +54,8 @@ export function PageHeader({ actor, context, sectionLabel, navigationToggle }: P
     navigate('/login', { replace: true });
   };
   return <header className="app-topbar">
-    <div className="topbar-left">{navigationToggle}{context ? <><span className="workspace-context">{context}</span><span className="workspace-separator" aria-hidden="true">/</span><span className="workspace-label">{sectionLabel}</span></> : <><Brand /><span className="workspace-label">智能订单客服</span></>}</div>
+    <div className="topbar-left">{navigationToggle}<span className="workspace-context">{context}</span><span className="workspace-separator" aria-hidden="true">/</span><span className="workspace-label">{sectionLabel}</span></div>
     <div className="topbar-right"><ModePill />
-      {!context && actor.role === 'user' && <Link className="topbar-user-link" to={location.pathname === '/app/service' ? '/app' : '/app/service'}>{location.pathname === '/app/service' ? '返回会话' : '售后与工单'}</Link>}
       <Dropdown menu={{ items: [
         { key: 'identity', label: <span>{actor.name} · {actor.role === 'staff' ? '客服专员' : '普通用户'}</span>, disabled: true },
         ...(apiMode === 'mock' ? [{ key: 'reset', label: '重置演示数据', icon: <ReloadOutlined />, disabled: busy, onClick: reset }] : []),

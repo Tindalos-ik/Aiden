@@ -1,9 +1,12 @@
+/** 用户售后、工单进度以及员工审核和处理。 */
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Checkbox, Drawer, Empty, Input, Select, Space, Spin, Table, Tabs, Tag, Typography, message } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api, apiMode } from '../api';
-import { PageHeader } from '../components/Common';
+import { PlusOutlined } from '@ant-design/icons';
+import { WorkspaceLayout } from '../components/WorkspaceLayout';
+import { useCreateConversation } from '../components/useCreateConversation';
 import { StaffLayout } from '../components/StaffLayout';
 import type { AfterSaleApplication, AfterSalePreview, ServiceProduct, ServiceTicket, SubmitAfterSaleInput } from '../types';
 
@@ -63,7 +66,10 @@ function TicketCard({ row, action }: { row: ServiceTicket; action?: React.ReactN
 }
 
 export function UserServicePage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedTab = searchParams.get('tab');
+  const activeTab = selectedTab === 'applications' || selectedTab === 'tickets' ? selectedTab : 'submit';
+  const createConversation = useCreateConversation();
   const requestedOrderNo = searchParams.get('orderNo')?.trim() ?? '';
   const requestedType = searchParams.get('requestType');
   const requestedReason = searchParams.get('reason') ?? '';
@@ -138,12 +144,13 @@ export function UserServicePage() {
     onSuccess: async () => { message.success('申请已取消'); await client.invalidateQueries({ queryKey: ['after-sales'] }); },
   });
   if (!actor.data) return <Spin />;
-  return <div className="workspace-shell"><PageHeader actor={actor.data} /><main style={{ width: '100%', maxWidth: 1000, margin: '28px auto', padding: 16 }}>
-    <Typography.Title level={3}>我的售后与工单</Typography.Title>
-    <Tabs items={[
+  return <WorkspaceLayout actor={actor.data} primary={<Button type="primary" aria-label="新建会话" icon={<PlusOutlined />} loading={createConversation.isPending} onClick={() => createConversation.mutate()}><span className="rail-primary-label">新建会话</span></Button>}><main className="user-service-page">
+    <Typography.Title level={2}>我的售后与工单</Typography.Title>
+    <Typography.Paragraph type="secondary">提交售后申请，查看本人申请与工单的处理进度。</Typography.Paragraph>
+    <Tabs activeKey={activeTab} onChange={(tab) => setSearchParams((current) => { const next = new URLSearchParams(current); if (tab === 'submit') next.delete('tab'); else next.set('tab', tab); return next; }, { replace: true })} items={[
       { key: 'submit', label: '提交售后申请', children: <Card title="申请退款、退货或换货">
-        <Space wrap style={{ marginBottom: 12 }}>
-          <Select disabled={submit.isPending} placeholder="选择本人订单" style={{ minWidth: 260 }} value={orderNo || undefined} options={(orders.data ?? []).map((row) => ({ label: `${row.orderNo} · ${row.items.map((item) => item.name).join('、')}`, value: row.orderNo }))} onChange={(value) => { previewSequence.current += 1; setOrderNo(value); setPreview(null); setConfirmed(false); }} />
+        <Space wrap className="service-order-controls">
+          <Select disabled={submit.isPending} aria-label="选择本人订单" placeholder="选择本人订单" className="service-order-select" value={orderNo || undefined} options={(orders.data ?? []).map((row) => ({ label: `${row.orderNo} · ${row.items.map((item) => item.name).join('、')}`, value: row.orderNo }))} onChange={(value) => { previewSequence.current += 1; setOrderNo(value); setPreview(null); setConfirmed(false); }} />
           <Select disabled={submit.isPending} value={kind} style={{ width: 110 }} options={Object.entries(requestText).map(([value, label]) => ({ value, label }))} onChange={(value) => { previewSequence.current += 1; setKind(value); setPreview(null); setConfirmed(false); }} />
           <Button loading={previewMutation.isPending} disabled={!orderNo || submit.isPending} onClick={() => requestPreview(orderNo, kind)}>核对订单与政策</Button>
         </Space><ErrorLine error={orders.error ?? previewMutation.error} />
@@ -163,7 +170,7 @@ export function UserServicePage() {
       { key: 'applications', label: '申请进度', children: <><ErrorLine error={applications.error ?? cancel.error} />{(applications.data ?? []).length ? applications.data!.map((row) => <ApplicationCard key={row.id} row={row} action={['pending', 'approved'].includes(row.status) && <Button size="small" danger loading={cancel.isPending} onClick={() => cancel.mutate(row.id)}>取消申请</Button>} />) : <Empty description="暂无售后申请" />}</> },
       { key: 'tickets', label: '工单进度', children: <><ErrorLine error={tickets.error} />{(tickets.data ?? []).length ? tickets.data!.map((row) => <TicketCard key={row.id} row={row} />) : <Empty description="暂无工单；投诉或异常问题可在会话中请求登记。" />}</> },
     ]} />
-  </main></div>;
+  </main></WorkspaceLayout>;
 }
 
 export function StaffServicePage() {

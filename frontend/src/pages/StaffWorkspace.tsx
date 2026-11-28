@@ -1,3 +1,4 @@
+/** 员工人工会话详情：队列、接入、回复和结单。 */
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Alert, Avatar, Button, Drawer, Empty, Input, Popconfirm, Spin, Tag, message } from 'antd';
 import { ArrowUpOutlined, CheckOutlined, ClockCircleOutlined, CustomerServiceOutlined, MessageOutlined, UserOutlined } from '@ant-design/icons';
@@ -31,7 +32,7 @@ function QueueList({ items, selectedId, onSelect, compact = false }: { items: Co
 }
 
 function QueueItem({ item, selected, onClick }: { item: Conversation; selected: boolean; onClick: () => void }) {
-  return <button className={`queue-item ${selected ? 'queue-item-selected' : ''}`} onClick={onClick}>
+  return <button type="button" className={`queue-item ${selected ? 'queue-item-selected' : ''}`} aria-current={selected ? 'page' : undefined} onClick={onClick}>
     <Avatar className={`queue-avatar ${item.status === 'waiting' ? 'queue-avatar-waiting' : ''}`} icon={<UserOutlined />} />
     <span className="queue-item-copy"><span className="queue-item-name">{item.userName || `用户 ${item.userId.slice(-4)}`}<time>{new Date(item.updatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time></span><span className="queue-item-subject">{item.subject || '订单咨询'}</span><span className="queue-item-preview">{item.lastMessagePreview || '申请人工客服接入'}</span></span>
     {item.status === 'waiting' && <span className="queue-item-wait-dot" />}
@@ -60,12 +61,6 @@ export function StaffWorkspace() {
   const messages = messagesQuery.data ?? [];
   const waitingCount = queue.filter((item) => item.status === 'waiting').length;
 
-  useEffect(() => {
-    if (!conversationId && queue.length) {
-      setSelectedSnapshot(queue[0]);
-      navigate(`/staff/${queue[0].id}`, { replace: true });
-    }
-  }, [conversationId, queue, navigate]);
   useEffect(() => {
     const container = messagesRef.current;
     container?.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
@@ -137,12 +132,12 @@ export function StaffWorkspace() {
         <div className="staff-mobile-queue-bar"><Button icon={<MessageOutlined />} onClick={() => setMobileQueueOpen(true)}>服务队列 <Tag className="queue-count">{waitingCount}</Tag></Button></div>
         {!conversation && !queueQuery.isLoading ? <div className="staff-inbox-empty">
           <div className="inbox-empty-art"><span className="inbox-empty-ring" /><span className="inbox-empty-icon"><CustomerServiceOutlined /></span><i className="inbox-empty-spark">✦</i></div>
-          <h2>{queue.length ? '选择一段会话' : '暂无待接入会话'}</h2><p>{queue.length ? '打开左侧队列查看对话并接入服务。' : '新会话将在左侧队列显示。'}</p>
-          {waitingCount > 0 && <Button type="primary" onClick={() => choose(queue.find((item) => item.status === 'waiting')!)}>查看 {waitingCount} 个待接入会话</Button>}
+          <h2>{queueQuery.isError ? '服务队列未加载' : '此会话不在当前队列'}</h2><p>可返回客服工作台查看当前待接入、服务中和已结束的会话。</p>
+          <Button type="primary" onClick={() => navigate('/staff')}>返回客服工作台</Button>
           {queueQuery.isError && <Button onClick={() => void queueQuery.refetch()}>重新载入队列</Button>}
         </div> : queueQuery.isLoading && !conversation ? <div className="chat-load-state"><Spin /><span>正在连接客服队列…</span></div> : conversation && <>
           <div className="staff-chat-header">
-            <div className="chat-title-cluster"><Avatar className="staff-customer-avatar" icon={<UserOutlined />} /><div><div className="chat-title">{conversation.userName || `用户 ${conversation.userId.slice(-4)}`}<span className="staff-user-id">{conversation.userId}</span></div><div className="chat-title-sub">{conversation.subject || '订单咨询'} · {messages.length} 条消息</div></div></div>
+            <div className="chat-title-cluster"><Avatar className="staff-customer-avatar" icon={<UserOutlined />} /><div><h1 className="chat-title">{conversation.userName || `用户 ${conversation.userId.slice(-4)}`}<span className="staff-user-id">{conversation.userId}</span></h1><div className="chat-title-sub">{conversation.subject || '订单咨询'} · {messages.length} 条消息</div></div></div>
             <div className="staff-header-actions"><StatusPill status={conversation.status} />{conversation.status === 'waiting' && <Button type="primary" icon={<CheckOutlined />} loading={accept.isPending} onClick={() => accept.mutate()}>接入会话</Button>}{conversation.status === 'staff' && <Popconfirm title="结束本次服务？" description="结束后，用户仍可查看完整对话。" okText="结束服务" cancelText="继续服务" onConfirm={() => close.mutate()}><Button className="close-service-button" danger loading={close.isPending}>结束服务</Button></Popconfirm>}</div>
           </div>
           {mutationError && <Alert className="inline-alert" type="error" showIcon message={mutationError} closable onClose={() => setMutationError('')} />}

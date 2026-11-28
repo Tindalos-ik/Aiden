@@ -1,3 +1,4 @@
+/** 客户会话详情：消息、引用、反馈和人工服务状态。 */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Alert, Avatar, Button, Drawer, Empty, Input, Popover, Spin, Tooltip, message } from 'antd';
 import { ArrowUpOutlined, CheckCircleFilled, ClockCircleOutlined, CustomerServiceOutlined, DislikeFilled, DislikeOutlined, FileTextOutlined, LikeFilled, LikeOutlined, PlusOutlined, StopOutlined, UserOutlined } from '@ant-design/icons';
@@ -5,7 +6,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { api, apiMode } from '../api';
-import { PageHeader, StatusPill } from '../components/Common';
+import { StatusPill } from '../components/Common';
+import { SupportArtwork } from '../components/SupportArtwork';
+import { useCreateConversation } from '../components/useCreateConversation';
+import { WorkspaceLayout } from '../components/WorkspaceLayout';
 import type { Actor, Citation, Conversation, Message as ChatMessageType, OrderCard, StreamEvent } from '../types';
 
 type AnswerFeedback = 'satisfied' | 'unsatisfied';
@@ -127,13 +131,13 @@ export function MessageBubble({ item, feedbackUserId, viewerRole = 'user', userN
   </div>;
 }
 
-function ConversationList({ conversations, selectedId, onSelect, onCreate, compact = false }: {
-  conversations: Conversation[]; selectedId?: string; onSelect: (id: string) => void; onCreate: () => void; compact?: boolean;
+function ConversationList({ conversations, selectedId, onSelect, onCreate, creating }: {
+  conversations: Conversation[]; selectedId?: string; onSelect: (id: string) => void; onCreate: () => void; creating: boolean;
 }) {
-  return <div className={`conversation-list-pane ${compact ? 'conversation-list-compact' : ''}`}>
-    <div className="conversation-list-header"><div><h2>我的会话</h2></div><Tooltip title="新建会话"><Button type="primary" shape="circle" icon={<PlusOutlined />} onClick={onCreate} aria-label="新建会话" /></Tooltip></div>
+  return <div className="conversation-list-pane">
+    <div className="conversation-list-header"><div><h2>我的会话</h2></div><Tooltip title="新建会话"><Button type="text" icon={<PlusOutlined />} onClick={onCreate} loading={creating} aria-label="新建会话" /></Tooltip></div>
     <div className="conversation-list-scroll">
-      {conversations.length ? conversations.map((conversation) => <button key={conversation.id} className={`conversation-item ${selectedId === conversation.id ? 'conversation-item-active' : ''}`} onClick={() => onSelect(conversation.id)}>
+      {conversations.length ? conversations.map((conversation) => <button key={conversation.id} type="button" className={`conversation-item ${selectedId === conversation.id ? 'conversation-item-active' : ''}`} aria-current={selectedId === conversation.id ? 'page' : undefined} onClick={() => onSelect(conversation.id)}>
         <span className="conversation-icon"><span className="mini-brand-mark">a</span></span>
         <span className="conversation-item-main"><span className="conversation-item-title">{conversation.subject || '订单咨询'}</span><span className="conversation-item-preview">{conversation.lastMessagePreview || '向 Aiden 咨询订单问题'}</span></span>
         <span className="conversation-item-meta"><time>{timeLabel(conversation.updatedAt)}</time><i className={`conversation-state-dot dot-${conversation.status}`} /></span>
@@ -148,11 +152,9 @@ function WelcomePanel({ onAsk }: { onAsk: (text: string) => void }) {
     ? suggestions
     : ['我的订单到哪了？', '帮我查一下售后申请进度', '退货需要满足哪些条件？'];
   return <div className="welcome-panel">
-    <div className="welcome-illustration"><div className="welcome-orbit orbit-one" /><div className="welcome-orbit orbit-two" /><div className="welcome-bubble"><span className="brand-mark"><span /><span /><span /><span /></span></div><span className="welcome-spark spark-one">✦</span><span className="welcome-spark spark-two">✳</span><span className="welcome-spark spark-three">·</span></div>
-    <h2>你好，我是 Aiden<span>。</span></h2>
-    <p>我可以帮你查询订单、物流和售后进度，解答商品与政策问题。<br />需要更多帮助时，也可以联系人工客服。</p>
+    <div className="chat-welcome-hero"><div><span className="eyebrow"><span className="eyebrow-line" />智能订单客服</span><h2>你好，我是 Aiden</h2><p>我可以帮你查询订单、物流与售后进度，解答商品与政策问题。</p></div><SupportArtwork className="chat-welcome-artwork" /></div>
     <div className="suggestions-label">试着问我</div>
-    <div className="suggestion-list">{visibleSuggestions.map((item, index) => <button key={item} className="suggestion-chip" onClick={() => onAsk(item)}><span className={`suggestion-index suggestion-index-${index}`}>0{index + 1}</span>{item}<ArrowUpOutlined /></button>)}</div>
+    <div className="suggestion-list">{visibleSuggestions.map((item, index) => <button key={item} type="button" className="suggestion-chip" onClick={() => onAsk(item)}><span className="suggestion-index">0{index + 1}</span>{item}<ArrowUpOutlined /></button>)}</div>
   </div>;
 }
 
@@ -236,15 +238,7 @@ export function UserWorkspace() {
     setRetryTurn((current) => current?.conversationId === completedRetry.conversationId && current.clientMessageId === completedRetry.clientMessageId ? null : current);
   }, [conversationId, messages, retryTurn]);
 
-  const createConversation = useMutation({
-    mutationFn: api.createConversation,
-    onSuccess: async (created) => {
-      await queryClient.invalidateQueries({ queryKey: ['conversations'] });
-      navigate(`/app/${created.id}`);
-      setMobileListOpen(false);
-    },
-    onError: (error) => message.error(error instanceof Error ? error.message : '无法新建会话'),
-  });
+  const createConversation = useCreateConversation(() => setMobileListOpen(false));
   const requestHandoff = useMutation({
     mutationFn: () => api.requestHandoff(conversationId!),
     onSuccess: async (updated) => {
@@ -255,10 +249,6 @@ export function UserWorkspace() {
     onError: (error) => message.error(error instanceof Error ? error.message : '申请转人工失败'),
   });
 
-  useEffect(() => {
-    if (!conversationId && !conversationQuery.isLoading && conversations.length) navigate(`/app/${conversations[0].id}`, { replace: true });
-    else if (conversationId && !conversationQuery.isLoading && conversations.length && !conversations.some((item) => item.id === conversationId)) navigate(`/app/${conversations[0].id}`, { replace: true });
-  }, [conversationId, conversationQuery.isLoading, conversations, navigate]);
   useEffect(() => () => {
     activeRequestRef.current = null;
     abortRef.current?.abort();
@@ -429,29 +419,29 @@ export function UserWorkspace() {
     }
   };
 
-  const listPane = <ConversationList conversations={conversations} selectedId={conversationId} onSelect={(id) => { navigate(`/app/${id}`); setMobileListOpen(false); }} onCreate={() => createConversation.mutate()} />;
+  const listPane = conversationQuery.isLoading ? <div className="sidebar-loading"><Spin /></div> : conversationQuery.isError ? <div className="sidebar-error"><Alert type="error" showIcon message="会话列表加载失败" description={conversationQuery.error instanceof Error ? conversationQuery.error.message : ''} action={<Button size="small" onClick={() => void conversationQuery.refetch()}>重试</Button>} /></div> : <ConversationList conversations={conversations} selectedId={conversationId} onSelect={(id) => { navigate(`/app/${id}`); setMobileListOpen(false); }} onCreate={() => createConversation.mutate()} creating={createConversation.isPending} />;
+  const primary = <Button type="primary" icon={<PlusOutlined />} aria-label="新建会话" loading={createConversation.isPending} onClick={() => createConversation.mutate()}><span className="rail-primary-label">新建会话</span></Button>;
 
   if (actorQuery.isLoading) return <div className="full-screen-state"><Spin /></div>;
   if (!actor) return <div className="full-screen-state"><Alert type="error" message="登录状态不可用" description="请重新登录后继续使用。" /></div>;
-  return <div className="workspace-shell user-shell">
-    <PageHeader actor={actor} />
+  return <WorkspaceLayout actor={actor} className="user-chat-layout" primary={primary}>
     <main className="user-workspace">
-      <aside className="user-sidebar">{conversationQuery.isLoading ? <div className="sidebar-loading"><Spin /></div> : conversationQuery.isError ? <div className="sidebar-error"><Alert type="error" showIcon message="会话列表加载失败" description={conversationQuery.error instanceof Error ? conversationQuery.error.message : ''} action={<Button size="small" onClick={() => void conversationQuery.refetch()}>重试</Button>} /></div> : listPane}</aside>
+      <aside className="user-sidebar">{listPane}</aside>
       <section className="user-chat-panel">
         <div className="chat-panel-header">
-          <div className="chat-title-cluster"><Button className="mobile-tools" type="text" icon={<FileTextOutlined />} onClick={() => setMobileListOpen(true)} aria-label="打开会话列表" /><span className="chat-title-mark"><span className="mini-brand-mark">a</span></span><div><div className="chat-title">{conversation?.subject || '订单咨询'}</div><div className="chat-title-sub">{apiMode === 'mock' ? '专属智能客服 · 订单信息仅对本人可见' : '智能客服 · 订单与售后信息仅对本人可见'}</div></div></div>
+          <div className="chat-title-cluster"><Button className="mobile-tools" type="text" icon={<FileTextOutlined />} onClick={() => setMobileListOpen(true)} aria-label="打开会话列表" /><span className="chat-title-mark"><span className="mini-brand-mark">a</span></span><div><h1 className="chat-title">{conversation?.subject || '订单咨询'}</h1><div className="chat-title-sub">{apiMode === 'mock' ? '专属智能客服 · 订单信息仅对本人可见' : '智能客服 · 订单与售后信息仅对本人可见'}</div></div></div>
           {conversation && <div className="chat-header-actions"><StatusPill status={conversation.status} />{conversation.status === 'bot' &&
-            <Button className="handoff-button" icon={<CustomerServiceOutlined />} loading={requestHandoff.isPending} disabled={isBusy} onClick={() => requestHandoff.mutate()}>转人工</Button>}</div>}
+            <Button className="handoff-button" aria-label="转人工" icon={<CustomerServiceOutlined />} loading={requestHandoff.isPending} disabled={isBusy} onClick={() => requestHandoff.mutate()}>转人工</Button>}</div>}
         </div>
         {conversationQuery.isError && <Alert className="inline-alert" type="error" showIcon message="连接会话服务失败" description={conversationQuery.error instanceof Error ? conversationQuery.error.message : '请稍后重试'} action={<Button size="small" onClick={() => void conversationQuery.refetch()}>重试</Button>} />}
-        {conversationQuery.isLoading ? <div className="chat-load-state"><Spin /><span>正在载入会话…</span></div> : !conversationId && !conversations.length ? <div className="chat-empty-state"><Empty description={<span>从一次订单咨询开始</span>}><Button type="primary" icon={<PlusOutlined />} onClick={() => createConversation.mutate()}>新建会话</Button></Empty></div> : conversationId && !conversation && !conversationQuery.isLoading ? <div className="chat-empty-state"><Empty description="找不到这个会话"><Button onClick={() => navigate('/app')}>返回会话列表</Button></Empty></div> : conversation && <>
+        {conversationQuery.isLoading ? <div className="chat-load-state"><Spin /><span>正在载入会话…</span></div> : !conversation ? (conversationQuery.isError ? null : <div className="chat-empty-state"><Empty description="找不到这个会话"><Button onClick={() => navigate('/app')}>返回服务总览</Button></Empty></div>) : <>
           <div className="chat-scroll-area">
             {conversation.status === 'waiting' && <div className="handoff-banner"><span className="handoff-banner-icon"><ClockCircleOutlined /></span><div><b>已进入人工客服队列</b><span>客服专员接入后会在此处回复，你也可以继续留言。</span></div><span className="queue-pulse" /></div>}
             {conversation.status === 'staff' && <div className="staff-banner"><span className="staff-banner-icon"><CustomerServiceOutlined /></span><div><b>{conversation.assignedStaffName || '人工客服'}已接入</b><span>你可以在此继续与客服交流。</span></div></div>}
             {conversation.status === 'closed' && <div className="closed-banner"><span>本次人工服务已结束。</span><Button size="small" onClick={() => createConversation.mutate()}>新建咨询</Button></div>}
             <MessageTimeline messages={selectedMessages} loading={messagesQuery.isLoading} error={messagesQuery.error} retry={() => void messagesQuery.refetch()} feedbackUserId={actor.id} />
             {apiMode === 'remote' && retryTurn && !isBusy && <Alert className="inline-alert" type="warning" showIcon message="本条回复未完成" description={<Button type="link" onClick={() => void send(retryTurn.text, retryTurn)}>重试回复</Button>} />}
-            {messages.length === 0 && !messagesQuery.isLoading && <WelcomePanel onAsk={(text) => void send(text)} />}
+            {messages.length === 0 && messagesQuery.isSuccess && conversation.status === 'bot' && <WelcomePanel onAsk={(text) => void send(text)} />}
             {isBusy && <div className="streaming-indicator"><span className="streaming-bars"><i /><i /><i /></span>{streamingText || '正在生成回复…'}</div>}
           </div>
           <div className="composer-wrap">
@@ -464,6 +454,6 @@ export function UserWorkspace() {
         </>}
       </section>
     </main>
-    <Drawer title="我的会话" placement="left" width={320} open={mobileListOpen} onClose={() => setMobileListOpen(false)} styles={{ body: { padding: 0 } }}>{listPane}</Drawer>
-  </div>;
+    <Drawer rootClassName="user-conversation-drawer" title="我的会话" placement="left" width="min(320px, 100vw)" open={mobileListOpen} onClose={() => setMobileListOpen(false)} styles={{ body: { padding: 0 } }}>{listPane}</Drawer>
+  </WorkspaceLayout>;
 }
