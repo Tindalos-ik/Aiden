@@ -1,0 +1,18 @@
+# 声明独立客服 CLI 的离线运行依赖。
+[project]
+name = "aiden-demo"
+version = "0.1.0"
+description = "只读订单客服 CLI"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "httpx>=0.28,<1",
+    "openai>=3.19,<4",
+    "pydantic>=2.13,<3",
+    "pymysql>=1.2,<2",
+    "sqlalchemy==2.0.57",
+]
+
+[tool.uv]
+package = false
+offline = true
+python-downloads = "never"
