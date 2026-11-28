@@ -114,7 +114,7 @@ class KnowledgeVectorStore:
             from pymilvus import MilvusClient
         except ImportError as exc:
             raise RuntimeError(
-                "缺少 pymilvus 依赖，请安装 backend/requirements-rag.txt 后再运行建库命令。"
+                "缺少 pymilvus。请在 backend 使用 uv sync --locked --offline --extra rag 准备依赖。"
             ) from exc
 
         self._collection = collection or rag_settings.milvus_collection

@@ -1,0 +1,40 @@
+# 本地 embedding HTTP 服务的独立 Python 环境。
+
+[project]
+name = "aiden-embedding"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "flagembedding==1.4.2",
+    "pydantic>=2.0,<3.0",
+    "transformers>=4.44,<5",
+    "uvicorn>=0.30,<1.0",
+]
+
+[dependency-groups]
+cpu = ["torch>=2.2,<3"]
+cu121 = ["torch>=2.2,<3"]
+
+[tool.uv]
+package = false
+offline = true
+python-downloads = "never"
+default-groups = ["cpu"]
+conflicts = [[{ group = "cpu" }, { group = "cu121" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", group = "cpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+    { index = "pytorch-cu121", group = "cu121", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
