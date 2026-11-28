@@ -1,4 +1,4 @@
--- Aiden MySQL 8.4 演示数据；先执行 python -m scripts.init_database 创建最终表结构。
+-- Aiden MySQL 8.4 演示数据；先在 backend 运行 uv run --no-sync python -m scripts.init_database。
 -- 连接客户端时显式指定当前目标数据库。
 -- 本脚本不会创建、选择、删除或清空数据库；请勿用于生产环境。
 -- Writes: users, login_sessions, products, product_skus, orders, order_items, shipments,
