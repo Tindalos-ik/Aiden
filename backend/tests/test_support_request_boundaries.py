@@ -3,7 +3,9 @@
 import json
 import unittest
 
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.prebuilt import ToolNode
 
 from app.agent.intent import SupportRequest
 from app.agent.nodes.intent import route_intent
@@ -11,6 +13,7 @@ from app.agent.nodes.knowledge import evidence_rejection, faq_tool_message
 from app.agent.nodes.request import finish_request
 from app.agent.nodes.tools import after_tools, make_dispatch_tool_call
 from app.agent.state import SupportState
+from app.services.tools.registry import SUPPORT_TOOLS_BY_NAME
 
 
 class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
@@ -74,6 +77,27 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["retrieval_status"], "searched")
         self.assertEqual([row["chunk_id"] for row in snapshot["retrieval_snapshot"]], ["current", "unscored"])
         self.assertEqual([row["score"] for row in snapshot["retrieval_snapshot"]], [0.8, None])
+
+    async def test_real_tool_node_rejects_unconfirmed_refund(self):
+        """真实注册工具从状态读取授权；未确认时直接拒绝写入。"""
+        submit = SUPPORT_TOOLS_BY_NAME["submit_after_sale"]
+        public_fields = submit.tool_call_schema.model_json_schema()["properties"]
+        self.assertEqual(set(public_fields), {"order_no", "reason", "policy_id", "policy_snapshot"})
+        builder = StateGraph(SupportState)
+        builder.add_node("refund", ToolNode([submit], handle_tool_errors=False))
+        builder.add_edge(START, "refund")
+        builder.add_edge("refund", END)
+        call = {"name": submit.name, "id": "refund-call", "type": "tool_call", "args": {
+            "order_no": "TEST-1", "reason": "质量问题", "policy_id": "policy", "policy_snapshot": "snapshot",
+        }}
+        result = await builder.compile().ainvoke({
+            "messages": [AIMessage(content="", tool_calls=[call])],
+            "user_id": "user", "conversation_id": "conversation", "assistant_message_id": "message",
+            "refund_authorized": False,
+        })
+        self.assertEqual(json.loads(result["messages"][-1].content), {
+            "status": "invalid", "message": "尚未确认提交申请",
+        })
 
     def test_order_lookup_cannot_authorize_logistics_for_unmatched_selection(self):
         """历史候选没有出现在本轮本人订单结果时，收回物流工具权限。"""

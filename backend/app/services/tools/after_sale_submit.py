@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.persistence.mysql.database import get_session_factory
 from app.persistence.mysql.models import Order, OrderItem
 from app.persistence.mysql.service_workflow import preview_request, submit_request
+from app.services.tools._results import _DATABASE_UNAVAILABLE, log_tool_failure
 
 
 @tool
@@ -33,7 +34,8 @@ def query_refund_policy(
         return json.dumps({"status": "ok", "policies": policies}, ensure_ascii=False)
     except LookupError:
         return json.dumps({"status": "invalid", "policies": []}, ensure_ascii=False)
-    except Exception:
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("query_refund_policy", exc)
         return json.dumps({"status": "error", "policies": []}, ensure_ascii=False)
 
 
@@ -85,5 +87,6 @@ def submit_after_sale(
     except (LookupError, ValueError) as exc:
         status = "policy_changed" if str(exc) == "政策已变化或失效，请重新查询并确认" else "invalid"
         return json.dumps({"status": status, "message": str(exc)}, ensure_ascii=False)
-    except Exception:
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("submit_after_sale", exc)
         return json.dumps({"status": "error", "message": "申请提交暂时失败，请稍后重试"}, ensure_ascii=False)

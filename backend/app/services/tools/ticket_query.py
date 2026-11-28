@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
@@ -12,25 +10,9 @@ from langgraph.prebuilt import InjectedState
 from app.persistence.mysql.database import get_session_factory
 from app.persistence.mysql.queries import list_user_tickets
 
+from app.services.tools._results import _DATABASE_UNAVAILABLE, iso_utc, json_result, log_tool_failure
+
 _TOOL_ERROR = "工单查询暂时无法完成，请稍后重试。"
-
-
-def _json_result(data: dict[str, Any]) -> str:
-    """统一返回 JSON 字符串，避免向模型传递数据库对象或内部异常。
-
-    参数：
-        data：仅包含公开工单业务字段的结果字典。
-    """
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-
-
-def _iso_utc(value: datetime | None) -> str | None:
-    """将按 UTC 保存的 MySQL 时间显式标注时区。
-
-    参数：
-        value：工单创建或解决时间，允许为空。
-    """
-    return f"{value.isoformat()}Z" if value is not None else None
 
 
 @tool
@@ -49,11 +31,11 @@ def query_ticket(
     """
     normalized_ticket_no = ticket_no.strip() if ticket_no is not None else None
     if normalized_ticket_no is not None and not normalized_ticket_no:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "tickets": [], "message": "请提供有效的工单号。"}
         )
     if normalized_ticket_no is not None and len(normalized_ticket_no) > 64:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "tickets": [], "message": "工单号过长，请检查后重试。"}
         )
 
@@ -67,12 +49,12 @@ def query_ticket(
                     "issue_type": row.issue_type,
                     "description": row.description,
                     "status": row.status,
-                    "created_at": _iso_utc(row.created_at),
-                    "resolved_at": _iso_utc(row.resolved_at),
+                    "created_at": iso_utc(row.created_at),
+                    "resolved_at": iso_utc(row.resolved_at),
                 }
                 for row in rows
             ]
-        return _json_result(
+        return json_result(
             {
                 "status": "ok",
                 "found": bool(tickets),
@@ -80,7 +62,8 @@ def query_ticket(
                 "message": "" if tickets else "当前账号下没有找到匹配的工单。",
             }
         )
-    except Exception:
-        return _json_result(
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("query_ticket", exc)
+        return json_result(
             {"status": "error", "found": False, "tickets": [], "message": _TOOL_ERROR}
         )

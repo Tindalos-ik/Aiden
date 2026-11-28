@@ -9,9 +9,8 @@ Session 只在同步查询期间打开，返回给模型的内容是经过筛选
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
@@ -23,30 +22,13 @@ from app.persistence.mysql.queries import (
     list_user_orders,
 )
 from app.services.rag.retrieval import RetrievalError, semantic_search
+from app.services.tools._results import _DATABASE_UNAVAILABLE, iso_utc, json_result, log_tool_failure
 
 _TOOL_ERROR = "查询暂时无法完成，请稍后重试。"
 _ORDER_LIMIT = 5
 # knowledge_chunks.questions 是多问法列表，塞进单数 question 字段时用全角竖线连接，
 # 与离线向量化文本里的分隔符保持一致，便于人工核对。
 _QUESTIONS_SEPARATOR = "｜"
-
-
-def _json_result(data: dict[str, Any]) -> str:
-    """以稳定的 UTF-8 JSON 交给模型，避免泄露 ORM 对象或异常文本。
-
-    参数：
-        data：已筛选为公开业务字段的工具结果字典。
-    """
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-
-
-def _iso_utc(value: datetime | None) -> str | None:
-    """将 MySQL 中按 UTC 约定保存的无时区时间标为 UTC。
-
-    参数：
-        value：数据库时间值，为空时返回 None。
-    """
-    return f"{value.isoformat()}Z" if value is not None else None
 
 
 @tool
@@ -64,7 +46,7 @@ def query_order(
     """
     normalized_order_no = (order_no or "").strip() or None
     if normalized_order_no is not None and len(normalized_order_no) > 64:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "orders": [], "message": "订单号过长，请检查后重试。"}
         )
 
@@ -82,7 +64,7 @@ def query_order(
                     "status": order.status,
                     "total_amount": str(order.total_amount),
                     "currency": order.currency,
-                    "ordered_at": _iso_utc(order.ordered_at),
+                    "ordered_at": iso_utc(order.ordered_at),
                     "items": [
                         {
                             "product_name": item.product_name_snapshot,
@@ -96,7 +78,7 @@ def query_order(
                 }
                 for order in orders
             ]
-        return _json_result(
+        return json_result(
             {
                 "status": "ok",
                 "found": bool(result_orders),
@@ -104,8 +86,9 @@ def query_order(
                 "message": "" if result_orders else "当前账号下没有找到匹配的订单。",
             }
         )
-    except Exception:
-        return _json_result({"status": "error", "message": _TOOL_ERROR, "orders": []})
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("query_order", exc)
+        return json_result({"status": "error", "message": _TOOL_ERROR, "orders": []})
 
 
 @tool
@@ -123,11 +106,11 @@ def query_logistics(
     """
     normalized_order_no = order_no.strip()
     if not normalized_order_no:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "shipments": [], "message": "请提供订单号。"}
         )
     if len(normalized_order_no) > 64:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "shipments": [], "message": "订单号过长，请检查后重试。"}
         )
 
@@ -135,7 +118,7 @@ def query_logistics(
         with get_session_factory()() as session:
             order = get_owned_order_with_shipments(session, user_id, normalized_order_no)
             if order is None:
-                return _json_result(
+                return json_result(
                     {
                         "status": "ok",
                         "found": False,
@@ -159,20 +142,20 @@ def query_logistics(
                         "carrier_name": shipment.carrier_name,
                         "tracking_no": shipment.tracking_no,
                         "status": shipment.status,
-                        "shipped_at": _iso_utc(shipment.shipped_at),
-                        "delivered_at": _iso_utc(shipment.delivered_at),
+                        "shipped_at": iso_utc(shipment.shipped_at),
+                        "delivered_at": iso_utc(shipment.delivered_at),
                         "events": [
                             {
                                 "status": event.status,
                                 "description": event.description,
                                 "location": event.location,
-                                "occurred_at": _iso_utc(event.occurred_at),
+                                "occurred_at": iso_utc(event.occurred_at),
                             }
                             for event in events
                         ],
                     }
                 )
-        return _json_result(
+        return json_result(
             {
                 "status": "ok",
                 "found": True,
@@ -181,8 +164,9 @@ def query_logistics(
                 "message": "" if shipments else "该订单目前没有包裹记录。",
             }
         )
-    except Exception:
-        return _json_result({"status": "error", "message": _TOOL_ERROR, "shipments": []})
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("query_logistics", exc)
+        return json_result({"status": "error", "message": _TOOL_ERROR, "shipments": []})
 
 
 def _display_question(chunk_questions: list[str], section_path: str) -> str:
@@ -220,11 +204,11 @@ def search_faq(question: str, category: str | None = None) -> str:
     """
     normalized_question = question.strip()
     if not normalized_question:
-        return _json_result(
+        return json_result(
             {"status": "ok", "results": [], "message": "请提供需要检索的问题。"}
         )
     if len(normalized_question) > 500:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "results": [], "message": "问题过长，请简要描述后重试。"}
         )
 
@@ -234,12 +218,10 @@ def search_faq(question: str, category: str | None = None) -> str:
             category=category.strip() if category else None,
             limit=rag_settings.effective_online_result_limit,
         )
-    except RetrievalError:
-        # 向量服务或 Milvus 不可用时明确报错，不退回关键词查询：静默降级会把“检索服务故障”
-        # 表现成“没有这条知识”，让 Agent 对用户说出无法核实的结论。
-        return _json_result({"status": "error", "message": _TOOL_ERROR, "results": []})
-    except Exception:
-        return _json_result({"status": "error", "message": _TOOL_ERROR, "results": []})
+    except (RetrievalError, *_DATABASE_UNAVAILABLE) as exc:
+        # 保留受控的检索不可用状态，避免把服务故障写成空召回。
+        log_tool_failure("search_faq", exc)
+        return json_result({"status": "error", "message": _TOOL_ERROR, "results": []})
 
     results = [
         {
@@ -251,11 +233,11 @@ def search_faq(question: str, category: str | None = None) -> str:
             "category": hit.chunk.category,
             "question": _display_question(hit.chunk.questions, hit.chunk.section_path),
             "answer": hit.chunk.answer,
-            "score": getattr(hit, "rerank_score", None),
+            "score": hit.rerank_score,
         }
         for index, hit in enumerate(hits, 1)
     ]
-    return _json_result(
+    return json_result(
         {
             "status": "ok",
             "results": results,

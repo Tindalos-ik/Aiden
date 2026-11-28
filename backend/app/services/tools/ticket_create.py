@@ -2,25 +2,16 @@
 
 from __future__ import annotations
 
-import json
-from typing import Annotated, Any
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 
 from app.persistence.mysql.ticket_write import create_user_ticket
+from app.services.tools._results import _DATABASE_UNAVAILABLE, json_result, log_tool_failure
 
 _ISSUE_TYPES = frozenset({"after_sales", "complaint", "human"})
 _TOOL_ERROR = "工单登记暂时无法完成，请稍后重试。"
-
-
-def _json_result(data: dict[str, Any]) -> str:
-    """只向模型返回公开业务字段，不传递 ORM 对象或内部异常。
-
-    参数：
-        data：已筛选的工单登记结果字典。
-    """
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 @tool
@@ -44,10 +35,10 @@ def create_ticket(
         assistant_message_id：图状态注入的本轮助手消息标识，用于关联登记操作。
     """
     if issue_type not in _ISSUE_TYPES:
-        return _json_result({"status": "invalid", "message": "不支持该工单类型。"})
+        return json_result({"status": "invalid", "message": "不支持该工单类型。"})
     normalized_description = description.strip()
     if not normalized_description or len(normalized_description) > 4000:
-        return _json_result({"status": "invalid", "message": "请提供不超过 4000 字的诉求描述。"})
+        return json_result({"status": "invalid", "message": "请提供不超过 4000 字的诉求描述。"})
 
     try:
         ticket = create_user_ticket(
@@ -57,7 +48,7 @@ def create_ticket(
             issue_type=issue_type,
             description=normalized_description,
         )
-        return _json_result(
+        return json_result(
             {
                 "status": "ok",
                 "ticket_no": ticket.ticket_no,
@@ -66,5 +57,6 @@ def create_ticket(
                 "already_exists": ticket.already_exists,
             }
         )
-    except Exception:
-        return _json_result({"status": "error", "message": _TOOL_ERROR})
+    except (LookupError, *_DATABASE_UNAVAILABLE) as exc:
+        log_tool_failure("create_ticket", exc)
+        return json_result({"status": "error", "message": _TOOL_ERROR})

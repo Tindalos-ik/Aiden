@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
@@ -12,25 +10,9 @@ from langgraph.prebuilt import InjectedState
 from app.persistence.mysql.database import get_session_factory
 from app.persistence.mysql.queries import list_user_after_sale_requests
 
+from app.services.tools._results import _DATABASE_UNAVAILABLE, iso_utc, json_result, log_tool_failure
+
 _TOOL_ERROR = "查询暂时无法完成，请稍后重试。"
-
-
-def _json_result(data: dict[str, Any]) -> str:
-    """只向模型返回筛选后的 JSON，不传递 ORM 对象或数据库异常。
-
-    参数：
-        data：含公开售后业务字段的结果字典。
-    """
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-
-
-def _iso_utc(value: datetime | None) -> str | None:
-    """将按 UTC 保存的 MySQL 时间显式标注为 UTC。
-
-    参数：
-        value：售后记录的可空时间值。
-    """
-    return f"{value.isoformat()}Z" if value is not None else None
 
 
 @tool
@@ -52,11 +34,11 @@ def query_after_sale(
     normalized_request_no = (request_no or "").strip() or None
     normalized_order_no = (order_no or "").strip() or None
     if normalized_request_no is not None and len(normalized_request_no) > 64:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "requests": [], "message": "申请号过长，请检查后重试。"}
         )
     if normalized_order_no is not None and len(normalized_order_no) > 64:
-        return _json_result(
+        return json_result(
             {"status": "invalid", "found": False, "requests": [], "message": "订单号过长，请检查后重试。"}
         )
 
@@ -79,13 +61,13 @@ def query_after_sale(
                     "requested_amount": (
                         str(row.requested_amount) if row.requested_amount is not None else None
                     ),
-                    "created_at": _iso_utc(row.created_at),
-                    "updated_at": _iso_utc(row.updated_at),
-                    "resolved_at": _iso_utc(row.resolved_at),
+                    "created_at": iso_utc(row.created_at),
+                    "updated_at": iso_utc(row.updated_at),
+                    "resolved_at": iso_utc(row.resolved_at),
                 }
                 for row in rows
             ]
-        return _json_result(
+        return json_result(
             {
                 "status": "ok",
                 "found": bool(requests),
@@ -93,7 +75,8 @@ def query_after_sale(
                 "message": "" if requests else "当前账号下没有找到匹配的售后申请。",
             }
         )
-    except Exception:
-        return _json_result(
+    except _DATABASE_UNAVAILABLE as exc:
+        log_tool_failure("query_after_sale", exc)
+        return json_result(
             {"status": "error", "found": False, "message": _TOOL_ERROR, "requests": []}
         )
