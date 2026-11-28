@@ -272,6 +272,18 @@ def list_owned_messages(
         return True, [_message_from_model(item) for item in messages]
 
 
+class MessagePairNotFound(LookupError):
+    """发送消息时，会话不存在或不归当前用户所有。"""
+
+
+class EmptyMessageError(ValueError):
+    """待发送的用户正文没有可用字符。"""
+
+
+class MessagePairConflict(ValueError):
+    """会话状态、生成状态或幂等键不允许本次发送。"""
+
+
 @dataclass(frozen=True)
 class MessagePair:
     """原子创建/重试后的结果；完整重试用 replay_content 重放已有回答。"""
@@ -297,11 +309,11 @@ def create_message_pair(
     参数：
         conversation_id：需要锁定并保存消息的会话主键。
         user_id：会话所有者主键，随会话 ID 一同验证。
-        content：本轮用户原文；重试时必须与原记录完全一致。
+        content：本轮用户原文；去除首尾空白后，重试内容必须与原记录一致。
         client_message_id：可选的客户端幂等键，同一轮用户和助手消息共用。
 
-    返回消息对及是否生成；归属缺失抛出 LookupError，状态或重试冲突抛出
-    ValueError，已提交用户消息缺少助手记录时抛出 RuntimeError。
+    返回消息对及是否生成。归属缺失、空消息、状态或重试冲突分别抛出
+    MessagePairNotFound、EmptyMessageError、MessagePairConflict；已提交用户消息缺少助手记录时抛出 RuntimeError。
     """
     now = utc_now_naive()
     with get_session_factory().begin() as session:
@@ -311,7 +323,11 @@ def create_message_pair(
             .with_for_update()
         )
         if conversation is None:
-            raise LookupError("会话不存在")
+            raise MessagePairNotFound("会话不存在")
+        # 先核对归属，跨用户访问和会话不存在统一返回 HTTP 404。
+        content = content.strip()
+        if not content:
+            raise EmptyMessageError("消息内容不能为空")
         if client_message_id:
             # 同一个客户端键必须对应同一段内容，否则拒绝覆盖已有用户消息。
             existing_user = session.scalar(
@@ -323,7 +339,7 @@ def create_message_pair(
             )
             if existing_user:
                 if existing_user.content != content:
-                    raise ValueError("clientMessageId 已用于另一条消息，请刷新会话后重试")
+                    raise MessagePairConflict("clientMessageId 已用于另一条消息，请刷新会话后重试")
                 assistant = session.scalar(
                     select(Message).where(
                         Message.conversation_id == conversation_id,
@@ -340,7 +356,7 @@ def create_message_pair(
                         replay_citations=assistant.citations or [],
                     )
                 if assistant.status == "streaming":
-                    raise ValueError("这条消息仍在生成回答，请稍后刷新会话")
+                    raise MessagePairConflict("这条消息仍在生成回答，请稍后刷新会话")
                 # 失败回答只有仍属于最新一轮用户输入时才能重生成；否则图会把后续
                 # 用户消息当作当前问法，却把问题池记录绑定到这条旧重试键。
                 later_user = session.scalar(
@@ -351,9 +367,9 @@ def create_message_pair(
                     ).limit(1)
                 )
                 if later_user is not None:
-                    raise ValueError("这条消息之后已有后续消息，不能重新生成旧回答")
+                    raise MessagePairConflict("这条消息之后已有后续消息，不能重新生成旧回答")
                 if conversation.status != "bot":
-                    raise ValueError("此会话已转人工，不能重新生成智能客服回答")
+                    raise MessagePairConflict("此会话已转人工，不能重新生成智能客服回答")
                 other_stream = session.scalar(
                     select(Message.id).where(
                         Message.conversation_id == conversation_id,
@@ -363,7 +379,7 @@ def create_message_pair(
                     ).limit(1)
                 )
                 if other_stream:
-                    raise ValueError("当前会话正在生成回答，请稍后再发送")
+                    raise MessagePairConflict("当前会话正在生成回答，请稍后再发送")
                 assistant.content = ""
                 assistant.citations = []
                 assistant.workflow_state = None
@@ -374,7 +390,7 @@ def create_message_pair(
                 return MessagePair(existing_user.id, assistant.id)
 
         if conversation.status != "bot":
-            raise ValueError("此会话当前不能发送智能客服消息")
+            raise MessagePairConflict("此会话当前不能发送智能客服消息")
 
         active_stream = session.scalar(
             select(Message.id)
@@ -386,7 +402,7 @@ def create_message_pair(
             .limit(1)
         )
         if active_stream:
-            raise ValueError("当前会话正在生成回答，请稍后再发送")
+            raise MessagePairConflict("当前会话正在生成回答，请稍后再发送")
 
         user_message_id = str(uuid4())
         assistant_message_id = str(uuid4())

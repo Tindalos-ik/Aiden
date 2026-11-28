@@ -1,12 +1,13 @@
 """提供普通用户的会话、人工留言、回答评价及智能客服 SSE 流式消息接口。"""
 
-import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from openai import APIConnectionError, APIStatusError, AuthenticationError, NotFoundError
 
 from app.agent.graph import build_support_graph
 from app.agent.models import model_configuration_error
@@ -14,12 +15,15 @@ from app.api.deps import current_actor
 from app.api.schemas import (
     CreateConversationRequest, HumanMessageRequest, MessageFeedbackRequest, StreamMessageRequest,
 )
-from app.api.sse import progress_payload, sse_event
+from app.api.sse import draft_delta, progress_payload, saved_answer, sse_event
 from app.persistence.mysql.chat import (
+    EmptyMessageError,
+    MessagePair,
+    MessagePairConflict,
+    MessagePairNotFound,
     create_conversation as create_mysql_conversation,
     create_message_pair,
     finish_assistant_message,
-    get_owned_conversation,
     list_owned_messages,
     list_user_conversations,
     submit_message_feedback,
@@ -151,135 +155,101 @@ async def stream_message(
 
     返回 SSE 响应；建流前不存在的会话、空白消息和状态冲突分别返回 404、422、409。
     """
-    conversation = get_owned_conversation(conversation_id, actor["id"])
-    if not conversation:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    text = body.text.strip()
-    if not text:
-        raise HTTPException(status_code=422, detail="消息内容不能为空")
+    user_id = actor["id"]
     try:
-        pair = create_message_pair(conversation_id, actor["id"], text, body.clientMessageId)
-    except ValueError as exc:
+        pair = create_message_pair(conversation_id, user_id, body.text, body.clientMessageId)
+    except MessagePairNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EmptyMessageError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MessagePairConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail="会话不存在") from exc
-
-    async def event_stream():
-        """依次产出启动、进度、草稿和终态事件，或重放已完成的幂等回答。
-
-        捕获外层会话、身份、消息对；不在生成期间持有数据库会话。
-        只有保存结果才作为 final 发出；失败发出 error 而不再发 done。
-        取消会继续传播，并在尚未完成时将助手占位消息收尾为 stopped。
-        """
-        answer_so_far = ""
-        finished = False
-        try:
-            # start 也放进 try/finally；客户端若在收到首个事件后立即断开，仍会标记 stopped。
-            yield sse_event("start", {"messageId": pair.assistant_message_id})
-
-            # 完全相同的重试直接重放数据库中已完成的回答，不再插入第二条用户消息。
-            if not pair.should_generate:
-                # 重放不拥有这条已完成记录的状态，播放中断也不能把原回答改成 stopped。
-                finished = True
-                yield sse_event("final", {
-                    "text": pair.replay_content, "citations": pair.replay_citations or [],
-                })
-                yield sse_event("done", {})
-                return
-
-            config_error = model_configuration_error()
-            if config_error:
-                finish_assistant_message(
-                    pair.assistant_message_id,
-                    conversation_id,
-                    actor["id"],
-                    config_error,
-                    "error",
-                )
-                finished = True
-                yield sse_event("error", {"error": config_error})
-                return
-
-            try:
-                graph = build_support_graph()
-                initial_state = {
-                    "conversation_id": conversation_id,
-                    "assistant_message_id": pair.assistant_message_id,
-                    "user_id": actor["id"],
-                }
-                async for event in graph.astream_events(
-                    initial_state, version="v2",
-                    config={"metadata": {
-                        "conversation_id": conversation_id,
-                        "assistant_message_id": pair.assistant_message_id,
-                        "aiden_source": "online",
-                    }},
-                ):
-                    progress = progress_payload(event)
-                    if progress is not None:
-                        yield sse_event("progress", progress)
-                    if (event.get("event") == "on_custom_event"
-                            and event.get("name") == "support_answer_delta"
-                            and event.get("metadata", {}).get("langgraph_node") == "generate"
-                            and not finished):
-                        delta = event.get("data", {}).get("text")
-                        if isinstance(delta, str) and delta:
-                            yield sse_event("delta", {"text": delta})
-                    if (event.get("event") == "on_chain_end" and event.get("name") == "save_answer"
-                            and event.get("metadata", {}).get("langgraph_node") == "save_answer"
-                            and not finished):
-                        output = event.get("data", {}).get("output", {})
-                        answer = output.get("answer") if isinstance(output, dict) else None
-                        if isinstance(answer, str):
-                            answer_so_far = answer
-                            # 保存已完成；从此不再拥有取消收尾权，避免迟到断线降级 complete。
-                            finished = True
-                            yield sse_event("final", {
-                                "text": answer, "citations": output.get("citations", []),
-                            })
-                            if output.get("handoff_committed"):
-                                yield sse_event("handoff", {})
-
-                if not answer_so_far:
-                    raise RuntimeError("模型没有生成可显示的回答。")
-                finished = True
-                yield sse_event("done", {})
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.exception("Agent failed for conversation %s", conversation_id)
-                raw_detail = str(exc).strip().lower()
-                if "api_key" in raw_detail or "api key" in raw_detail or "authentication" in raw_detail:
-                    detail = "模型认证失败：请检查后端模型 API Key 配置。"
-                elif "connection error" in raw_detail or "connecterror" in raw_detail:
-                    detail = "模型连接失败：请检查后端模型 Base URL 和本机网络连接。"
-                elif "404" in raw_detail or "model_not_found" in raw_detail:
-                    detail = "模型不可用：请检查后端配置的模型名称。"
-                else:
-                    detail = "模型暂时无法回答，请检查服务日志后重试。"
-                finish_assistant_message(
-                    pair.assistant_message_id,
-                    conversation_id,
-                    actor["id"],
-                    detail,
-                    "error",
-                )
-                finished = True
-                yield sse_event("error", {"error": detail})
-        finally:
-            # 草稿不落库：取消前未收到保存结果时仍用空正文 stopped；仓储终态闸门
-            # 保护已提交但保存事件尚未送达的 complete，不会被迟到取消降级。
-            if not finished:
-                finish_assistant_message(
-                    pair.assistant_message_id,
-                    conversation_id,
-                    actor["id"],
-                    answer_so_far,
-                    "stopped",
-                )
 
     return StreamingResponse(
-        event_stream(),
+        _message_events(conversation_id, user_id, pair),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
+
+
+class _MissingModelConfiguration(RuntimeError):
+    """模型配置缺失，保留可直接展示的配置提示。"""
+
+
+def _stream_error_detail(exc: Exception) -> str:
+    """根据模型 SDK 的异常类型选择 SSE 错误文案，隐藏内部异常细节。
+
+    参数：
+        exc：流式生成期间抛出的异常，原始详情仅进入服务日志。
+    """
+    if isinstance(exc, _MissingModelConfiguration):
+        return str(exc)
+    if isinstance(exc, AuthenticationError):
+        return "模型认证失败：请检查后端模型 API Key 配置。"
+    if isinstance(exc, APIConnectionError):
+        return "模型连接失败：请检查后端模型 Base URL 和本机网络连接。"
+    if isinstance(exc, NotFoundError) or (
+        isinstance(exc, APIStatusError) and exc.code == "model_not_found"
+    ):
+        return "模型不可用：请检查后端配置的模型名称。"
+    return "模型暂时无法回答，请检查服务日志后重试。"
+
+
+async def _message_events(conversation_id: str, user_id: str, pair: MessagePair) -> AsyncIterator[str]:
+    """重放已完成回答，或运行客服图并发送草稿、保存结果及唯一的结束事件。
+
+    参数：
+        conversation_id：已通过归属校验的聊天会话主键。
+        user_id：当前已认证用户主键，随图状态和消息收尾写入传递。
+        pair：仓储返回的用户/助手消息对，包括幂等重放数据或新建占位行。
+    """
+    start = sse_event("start", {"messageId": pair.assistant_message_id})
+    if not pair.should_generate:
+        # 重放不拥有已完成记录的状态，断线时无需写回。
+        yield start
+        yield sse_event("final", {"text": pair.replay_content, "citations": pair.replay_citations or []})
+        yield sse_event("done", {})
+        return
+
+    pending = True
+    try:
+        yield start
+        if config_error := model_configuration_error():
+            raise _MissingModelConfiguration(config_error)
+
+        initial_state = {"conversation_id": conversation_id, "assistant_message_id": pair.assistant_message_id,
+                         "user_id": user_id}
+        metadata = {"conversation_id": conversation_id, "assistant_message_id": pair.assistant_message_id,
+                    "aiden_source": "online"}
+        graph = build_support_graph()
+        async with aclosing(graph.astream_events(initial_state, version="v2", config={"metadata": metadata})) as events:
+            async for event in events:
+                if not pending:
+                    continue
+                if (progress := progress_payload(event)) is not None:
+                    yield sse_event("progress", progress)
+                elif (delta := draft_delta(event)) is not None:
+                    yield sse_event("delta", {"text": delta})
+                elif (saved := saved_answer(event)) is not None:
+                    # 保存节点已结束事务；从这一刻起，断线或追踪异常均不改写最终记录。
+                    pending = False
+                    yield sse_event("final", {"text": saved["answer"], "citations": saved.get("citations", [])})
+                    if saved.get("handoff_committed"):
+                        yield sse_event("handoff", {})
+        if pending:
+            raise RuntimeError("客服图未返回已保存的回答。")
+    except Exception as exc:
+        # HTTP 响应已经开始，运行异常在这一处记日志并转为协议的终止事件。
+        if not isinstance(exc, _MissingModelConfiguration):
+            logger.exception("Agent failed for conversation %s", conversation_id)
+        detail = _stream_error_detail(exc)
+        if pending:
+            pending = False
+            finish_assistant_message(pair.assistant_message_id, conversation_id, user_id, detail, "error")
+        yield sse_event("error", {"error": detail})
+    else:
+        yield sse_event("done", {})
+    finally:
+        if pending:
+            # 草稿不落库；数据库终态闸门保护已提交、但事件尚未到达的回答。
+            finish_assistant_message(pair.assistant_message_id, conversation_id, user_id, "", "stopped")

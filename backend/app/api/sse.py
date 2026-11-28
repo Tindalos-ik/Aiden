@@ -28,14 +28,44 @@ def progress_payload(event: dict[str, Any]) -> dict[str, str] | None:
     """
     node = event.get("metadata", {}).get("langgraph_node")
     name = event.get("name")
-    if event.get("event") == "on_custom_event" and name == "support_progress":
-        if node in {"recognize_intent", "assess_knowledge", "generate"}:
-            data = event.get("data", {})
-            return {"stage": data["stage"], "message": data["message"]}
-    if event.get("event") == "on_tool_start" and name in _TOOL_PROGRESS:
-        if node == f"run_{name}":
-            stage, message = _TOOL_PROGRESS[name]
-            return {"stage": stage, "message": message}
+    kind = event.get("event")
+    if kind == "on_custom_event" and name == "support_progress" and node in {
+        "recognize_intent", "assess_knowledge", "generate",
+    }:
+        data = event["data"]
+        return {"stage": data["stage"], "message": data["message"]}
+    if kind == "on_tool_start" and name in _TOOL_PROGRESS and node == f"run_{name}":
+        stage, message = _TOOL_PROGRESS[name]
+        return {"stage": stage, "message": message}
+    return None
+
+
+def draft_delta(event: dict[str, Any]) -> str | None:
+    """从生成节点提取可展示的非空草稿增量。
+
+    参数：
+        event：LangGraph v2 运行事件；其他节点和模型原始事件无权发布草稿。
+    """
+    if (event.get("event") == "on_custom_event"
+            and event.get("name") == "support_answer_delta"
+            and event.get("metadata", {}).get("langgraph_node") == "generate"):
+        text = event["data"]["text"]
+        if isinstance(text, str) and text:
+            return text
+    return None
+
+
+def saved_answer(event: dict[str, Any]) -> dict[str, Any] | None:
+    """识别保存节点的完成结果，供流式出口生成权威正文和人工状态事件。
+
+    参数：
+        event：LangGraph v2 运行事件；只接收 save_answer 节点发出的自身完成事件。
+    """
+    if (event.get("event") == "on_chain_end" and event.get("name") == "save_answer"
+            and event.get("metadata", {}).get("langgraph_node") == "save_answer"):
+        output = event["data"]["output"]
+        if isinstance(output, dict) and isinstance(output.get("answer"), str) and output["answer"]:
+            return output
     return None
 
 
