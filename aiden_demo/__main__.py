@@ -3,6 +3,9 @@
 import argparse
 import logging
 import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from .orders import OrderTools
 from .session import SupportSession
@@ -24,14 +27,15 @@ class Progress:
 
 def main() -> int:
     """启动固定顾客会话；在进程边界安全报告错误并终止。"""
-    parser = argparse.ArgumentParser(description="只读客服 CLI。直接输入自然语言问题，输入 /exit 或发出 EOF 后退出。")
-    parser.parse_args()
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="只读客服 CLI。直接输入自然语言问题，输入 /exit 或发出 EOF 后退出。")
+    parser.parse_args()
     # 禁用第三方日志，所有可见进度都使用本程序固定字段。
     logging.disable(logging.CRITICAL)
     progress = Progress()
     try:
+        load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False, encoding="utf-8-sig")
         settings = Settings()
         session = SupportSession(
             settings.chat(), OrderTools(settings.database_url, settings.customer_id),

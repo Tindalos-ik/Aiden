@@ -9,10 +9,93 @@ dependencies = [
     "openai>=3.19,<4",
     "pydantic>=2.13,<3",
     "pymysql>=1.2,<2",
+    "python-dotenv>=1.2,<2",
     "sqlalchemy==2.0.57",
 ]
 
+[project.scripts]
+aiden_demo = "aiden_demo.__main__:main"
+
+[build-system]
+requires = ["setuptools>=80.10.2,<85"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["aiden_demo"]
+
 [tool.uv]
-package = false
 offline = true
 python-downloads = "never"
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64' and platform_python_implementation == 'CPython'"]
+
+# 项目解析器可能选择未缓存的异平台 wheel 元数据；以下取自官方 Windows wheel。
+[[tool.uv.dependency-metadata]]
+name = "sqlalchemy"
+version = "2.0.57"
+requires-python = ">=3.7"
+requires-dist = [
+    'importlib-metadata; python_version < "3.8"',
+    'greenlet>=1; platform_machine == "aarch64" or (platform_machine == "ppc64le" or (platform_machine == "x86_64" or (platform_machine == "amd64" or (platform_machine == "AMD64" or (platform_machine == "win32" or platform_machine == "WIN32")))))',
+    "typing-extensions>=4.6.0",
+    'greenlet>=1; extra == "asyncio"',
+    'mypy>=0.910; extra == "mypy"',
+    'pyodbc; extra == "mssql"',
+    'pymssql; extra == "mssql-pymssql"',
+    'pyodbc; extra == "mssql-pyodbc"',
+    'mysqlclient>=1.4.0; extra == "mysql"',
+    'mysql-connector-python; extra == "mysql-connector"',
+    'mariadb!=1.1.10,!=1.1.2,!=1.1.5,>=1.0.1; extra == "mariadb-connector"',
+    'cx_oracle>=8; extra == "oracle"',
+    'oracledb>=1.0.1; extra == "oracle-oracledb"',
+    'psycopg2>=2.7; extra == "postgresql"',
+    'pg8000>=1.29.1; extra == "postgresql-pg8000"',
+    'greenlet>=1; extra == "postgresql-asyncpg"',
+    'asyncpg; extra == "postgresql-asyncpg"',
+    'psycopg2-binary; extra == "postgresql-psycopg2binary"',
+    'psycopg2cffi; extra == "postgresql-psycopg2cffi"',
+    'psycopg>=3.0.7; extra == "postgresql-psycopg"',
+    'psycopg[binary]>=3.0.7; extra == "postgresql-psycopgbinary"',
+    'pymysql; extra == "pymysql"',
+    'greenlet>=1; extra == "aiomysql"',
+    'aiomysql>=0.2.0; extra == "aiomysql"',
+    'greenlet>=1; extra == "aioodbc"',
+    'aioodbc; extra == "aioodbc"',
+    'greenlet>=1; extra == "asyncmy"',
+    'asyncmy>=0.2.12; extra == "asyncmy"',
+    'greenlet>=1; extra == "aiosqlite"',
+    'aiosqlite; extra == "aiosqlite"',
+    'typing_extensions!=3.10.0.1; extra == "aiosqlite"',
+    'sqlcipher3_binary; extra == "sqlcipher"',
+]
+provides-extras = [
+    "asyncio", "mypy", "mssql", "mssql-pymssql", "mssql-pyodbc", "mysql",
+    "mysql-connector", "mariadb-connector", "oracle", "oracle-oracledb", "postgresql",
+    "postgresql-pg8000", "postgresql-asyncpg", "postgresql-psycopg2binary",
+    "postgresql-psycopg2cffi", "postgresql-psycopg", "postgresql-psycopgbinary",
+    "pymysql", "aiomysql", "aioodbc", "asyncmy", "aiosqlite", "sqlcipher",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "jiter"
+version = "0.17.0"
+requires-python = ">=3.10"
+requires-dist = []
+
+[[tool.uv.dependency-metadata]]
+name = "pydantic-core"
+version = "2.50.4"
+requires-python = ">=3.10"
+requires-dist = ["typing-extensions>=4.16.0"]
+
+[[tool.uv.dependency-metadata]]
+name = "greenlet"
+version = "3.5.6"
+requires-python = ">=3.10"
+requires-dist = [
+    'Sphinx; extra == "docs"',
+    'furo; extra == "docs"',
+    'objgraph; extra == "test"',
+    'psutil; extra == "test"',
+    'setuptools; extra == "test"',
+]
+provides-extras = ["docs", "test"]
